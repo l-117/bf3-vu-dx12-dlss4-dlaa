@@ -1,0 +1,25 @@
+# Build outputs & intermediate artifacts
+dist/
+build/
+out/
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+*.iobj
+*.ipdb
+*.dll
+*.exe
+*.zip
+
+# Runtime logs & crash dumps
+*.log
+*.dmp
+*.old_loaded
+
+# Editor & OS metadata
+.vs/
+.vscode/
+Thumbs.db
+Desktop.ini
