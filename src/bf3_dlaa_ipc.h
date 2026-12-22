@@ -81,7 +81,7 @@ struct Bf3DlaaShm {
     uint32_t dlssVerMajor;          // Official signed nvngx_dlss.dll PE version (e.g. 310)
     uint32_t dlssVerMinor;
     uint32_t dlssVerBuild;
-    uint32_t reservedPad;
+    volatile uint32_t nvTelemetryEnable;
 };
 #pragma pack(pop)
 

@@ -27,8 +27,10 @@
 static HMODULE g_SelfModule = nullptr;
 static HMODULE g_RealDxgi = nullptr;
 static HMODULE g_D3dCompiler = nullptr;
-static INIT_ONCE g_InitOnce = INIT_ONCE_STATIC_INIT;
+static INIT_ONCE g_RealDxgiOnce = INIT_ONCE_STATIC_INIT;
+static INIT_ONCE g_ModInitOnce = INIT_ONCE_STATIC_INIT;
 static INIT_ONCE g_User32HooksOnce = INIT_ONCE_STATIC_INIT;
+static volatile LONG g_CrtInitialized = 0;
 static bool g_BypassProcess = false;
 static LARGE_INTEGER g_QpcFreq = {};
 
@@ -75,7 +77,7 @@ struct SsaaConfig {
     int casPresetIdx = 2;       // 0 = 0%, 1 = 25%, 2 = 45%, 3 = 65%
     float casSharpness = 0.45f;
     bool showToast = true;
-    int osdMode = 1;            // 1 = Persistent Top-Center [Default], 2 = Persistent Top-Right, 0 = Hidden (Popup-Only)
+    int osdMode = 0;            // 0 = Hidden [Default, MSI Afterburner friendly], 1 = Persistent Top-Center, 2 = Persistent Top-Right
     bool nvDlssIndicator = false; // F7: Official NVIDIA nvngx_dlss.dll built-in __NGX_SHOW_INDICATOR=1024 watermark
     int toggleNvIndKey = VK_F7;
     int toggleOsdKey = VK_F8;
@@ -102,19 +104,32 @@ static bool IsProcessShuttingDown() {
 }
 
 static void WriteLog(const char* fmt, ...) {
-    if (!g_Cfg.logPath[0]) return;
-    FILE* fp = nullptr;
-    if (_wfopen_s(&fp, g_Cfg.logPath, L"a") != 0 || !fp) return;
+    if (!g_Cfg.logPath[0] || InterlockedCompareExchange(&g_CrtInitialized, 0, 0) == 0) return;
+    HANDLE hFile = CreateFileW(g_Cfg.logPath, FILE_APPEND_DATA,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return;
     SYSTEMTIME st;
     GetLocalTime(&st);
-    fprintf(fp, "[%02d:%02d:%02d.%03d][P:%lu] ",
-            st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, GetCurrentProcessId());
-    va_list args;
-    va_start(args, fmt);
-    vfprintf(fp, fmt, args);
-    va_end(args);
-    fprintf(fp, "\n");
-    fclose(fp);
+    char lineBuf[2048];
+    int prefixLen = snprintf(lineBuf, sizeof(lineBuf), "[%02d:%02d:%02d.%03d][P:%lu] ",
+                             st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, GetCurrentProcessId());
+    if (prefixLen < 0) prefixLen = 0;
+    if ((size_t)prefixLen < sizeof(lineBuf) - 2) {
+        va_list args;
+        va_start(args, fmt);
+        int bodyLen = vsnprintf(lineBuf + prefixLen, sizeof(lineBuf) - (size_t)prefixLen - 2, fmt, args);
+        va_end(args);
+        if (bodyLen >= 0) {
+            size_t total = (size_t)prefixLen + (size_t)bodyLen;
+            if (total >= sizeof(lineBuf) - 2) total = sizeof(lineBuf) - 2;
+            lineBuf[total++] = '\r';
+            lineBuf[total++] = '\n';
+            DWORD written = 0;
+            WriteFile(hFile, lineBuf, (DWORD)total, &written, nullptr);
+        }
+    }
+    CloseHandle(hFile);
 }
 
 static void SaveConfigIni() {
@@ -162,8 +177,10 @@ static void LoadConfigIni() {
     if (GetFileAttributesExW(g_Cfg.logPath, GetFileExInfoStandard, &fad)) {
         uint64_t sz = ((uint64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
         if (sz > (2ULL * 1024ULL * 1024ULL)) {
-            FILE* fp = nullptr;
-            if (_wfopen_s(&fp, g_Cfg.logPath, L"w") == 0 && fp) fclose(fp);
+            HANDLE hTrunc = CreateFileW(g_Cfg.logPath, GENERIC_WRITE,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                        nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hTrunc != INVALID_HANDLE_VALUE) CloseHandle(hTrunc);
         }
     }
 
@@ -193,8 +210,8 @@ static void LoadConfigIni() {
         if (d < bestDiff) { bestDiff = d; g_Cfg.casPresetIdx = i; }
     }
 
-    g_Cfg.osdMode = GetPrivateProfileIntW(L"BF3_SSAA", L"OsdMode", 1, g_Cfg.iniPath);
-    if (g_Cfg.osdMode < 0 || g_Cfg.osdMode > 2) g_Cfg.osdMode = 1;
+    g_Cfg.osdMode = GetPrivateProfileIntW(L"BF3_SSAA", L"OsdMode", 0, g_Cfg.iniPath);
+    if (g_Cfg.osdMode < 0 || g_Cfg.osdMode > 2) g_Cfg.osdMode = 0;
     g_Cfg.nvDlssIndicator = GetPrivateProfileIntW(L"BF3_SSAA", L"NvDlssIndicator", 0, g_Cfg.iniPath) != 0;
     g_Cfg.showToast = GetPrivateProfileIntW(L"BF3_SSAA", L"ShowToast", 1, g_Cfg.iniPath) != 0;
     g_Cfg.toggleNvIndKey = GetPrivateProfileIntW(L"BF3_SSAA", L"ToggleNVIndicatorKey", VK_F7, g_Cfg.iniPath);
@@ -2303,6 +2320,7 @@ static bool RebuildOrRebindDlaaBridge() {
     shm->hFenceOut32     = (uint32_t)(uintptr_t)g_NtFOut;
     shm->createFlags     = g_CurrentNgxFlags;
     shm->showNgxIndicator= g_Cfg.nvDlssIndicator ? 1u : 0u;
+    InterlockedExchange((volatile LONG*)&shm->nvTelemetryEnable, (g_Cfg.osdMode != 0) ? 1 : 0);
     InterlockedExchange64((volatile LONG64*)&shm->targetFrame, 0);
     InterlockedExchange64((volatile LONG64*)&shm->claimedFrame, 0);
     InterlockedExchange64((volatile LONG64*)&shm->submittedFrame, 0);
@@ -2519,10 +2537,11 @@ static void __fastcall Hook_RenderView_UpdateMatrices(void* rv, void* /*edxUnuse
         }
     }
 
+    bool isMainSimView = (rv == mainRv) || (!mainRv);
     bool jitterEnabled = InterlockedCompareExchange(&g_TemporalJitterFlag, 0, 0) != 0;
 
     // Advance Halton phase once per pipelined Simulation frame as soon as previous frame was latched by Render
-    if (isAuthoritativeWorldView && g_SimCamSnapConsumed) {
+    if (isMainSimView && g_SimCamSnapConsumed) {
         g_JitterPhase = (g_JitterPhase + 1u) & 15u;
         ++g_SimCamSeq;
         g_SimCamSnapConsumed = false;
@@ -2536,7 +2555,7 @@ static void __fastcall Hook_RenderView_UpdateMatrices(void* rv, void* /*edxUnuse
         jPxY = HaltonSeq(idx, 3u);
     }
 
-    if (isAuthoritativeWorldView) {
+    if (isMainSimView) {
         g_SimCamSnap.seq       = g_SimCamSeq;
         g_SimCamSnap.unjitProj = *pProj;
         g_SimCamSnap.unjitVP   = *pVP;
@@ -2745,6 +2764,7 @@ static void HarvestCompletedLatencyQueries() {
 }
 
 static void BeginFrameLatencyMeasurementOnContext() {
+    if (ComputeEffectiveOsdAlpha() <= 0.001f) return;
     if (g_CurFrameCpuStartQpcMs > 0.0 || !g_Context || !g_Device) return;
     g_CurFrameCpuStartQpcMs = GetQpcMs();
     if (!EnsureLatencyQueriesCreated() || g_LatActiveSlot >= 0) return;
@@ -4347,11 +4367,17 @@ static HRESULT STDMETHODCALLTYPE Hook_ScPresent(IDXGISwapChain* pThis, UINT Sync
     }
 
     const bool needDownsample = (g_VirtW != g_PhysW || g_VirtH != g_PhysH);
-    UpdateOsdFrameMetrics();
     const float toastAlpha = ComputeEffectiveOsdAlpha();
+    const bool osdVisible = (toastAlpha > 0.001f);
+    if (g_Shm) {
+        InterlockedExchange((volatile LONG*)&g_Shm->nvTelemetryEnable, (g_Cfg.osdMode != 0) ? 1 : 0);
+    }
     OsdStripData osd = {};
-    if (toastAlpha > 0.001f) {
+    if (osdVisible) {
+        UpdateOsdFrameMetrics();
         BuildTopOsdStrip(osd);
+    } else if (g_OsdDisplayedFps != 0 || g_FrameDtRingCount != 0) {
+        ResetOsdFrameMetrics();
     }
 
     // Native 1080p fast path: 0.008ms hardware DMA CopyResource + <0.003ms sub-viewport top strip (~4,400 px only!)
@@ -4418,7 +4444,7 @@ static HRESULT STDMETHODCALLTYPE Hook_ScPresent(IDXGISwapChain* pThis, UINT Sync
     }
 
     EndFrameLatencyMeasurementBeforePresent();
-    if (g_LatencyFence && g_Context4) {
+    if (osdVisible && g_LatencyFence && g_Context4) {
         ScopedTlsFlag internalGuard(t_InInternalContextCall);
         ++g_LatencyFenceSignaled;
         g_Context4->Signal(g_LatencyFence, g_LatencyFenceSignaled);
@@ -4447,7 +4473,7 @@ static HRESULT STDMETHODCALLTYPE Hook_ScPresent(IDXGISwapChain* pThis, UINT Sync
     if (g_UsingFlipModel) flipGuard.Restore(g_Context);
 
     // Keep cached Windowed state synced if user Alt+Tabbed out of Exclusive Fullscreen
-    if ((hr == DXGI_STATUS_OCCLUDED || (g_PresentFrameCount & 63u) == 0u) &&
+    if (hr == DXGI_STATUS_OCCLUDED &&
         g_HasCachedScDesc && !IsVirtualSupersamplingConfigured() && !IsFlipTearingSwapChain()) {
         BOOL actualFs = FALSE;
         PFN_ScGetFullscreen origGetFs = (PFN_ScGetFullscreen)g_Vtbl_ScGetFullscreen.GetOrig(pThis);
@@ -4485,7 +4511,7 @@ static HRESULT STDMETHODCALLTYPE Hook_ScPresent(IDXGISwapChain* pThis, UINT Sync
 
 // ============================================================================
 // Proactive Options -> Video Freeze Shield + Pre-Cached Display Mode Sanitizer
-// - Hides headless/virtual 0-output adapters (headless compute GPUs, virtual adapters, Basic Render)
+// - Hides headless/virtual 0-output adapters (PRO 6000, MuMu x2, Basic Render)
 // - Deduplicates 244 Scaling/Interlaced mode triplets -> ~35 clean progressive modes in RAM
 // - Keys g_ModeCache by HMONITOR + DeviceName + Registry Desktop Size (immune to IDXGIOutput* reuse!)
 // ============================================================================
@@ -5021,7 +5047,42 @@ static void HookFactoryInterfaces(void* pFactoryObj) {
 // ============================================================================
 // System DXGI Loader & Export Forwarding
 // ============================================================================
-static BOOL CALLBACK InitRealDxgiCallback(PINIT_ONCE, PVOID, PVOID*) {
+typedef HRESULT (WINAPI *PFN_SetAppCompatStringPointer)(SIZE_T, const char*);
+static SIZE_T g_PendingAppCompatLen = 0;
+static const char* g_PendingAppCompatPtr = nullptr;
+static volatile LONG g_HasPendingAppCompat = 0;
+
+static BOOL CALLBACK InitRealDxgiProcsCallback(PINIT_ONCE, PVOID, PVOID*) {
+    wchar_t dxgiPath[MAX_PATH];
+    UINT len = GetSystemDirectoryW(dxgiPath, MAX_PATH - 12);
+    if (len > 0 && len < MAX_PATH - 12) {
+        if (dxgiPath[len - 1] != L'\\') {
+            dxgiPath[len++] = L'\\';
+        }
+        const wchar_t kName[] = L"dxgi.dll";
+        for (UINT i = 0; i <= 8; ++i) {
+            dxgiPath[len + i] = kName[i];
+        }
+        g_RealDxgi = LoadLibraryW(dxgiPath);
+        if (g_RealDxgi) {
+            for (int i = 0; i < 19; ++i) {
+                g_RealDxgiProcs[i] = GetProcAddress(g_RealDxgi, kDxgiExportNames[i]);
+            }
+            if (InterlockedExchange(&g_HasPendingAppCompat, 0) != 0 && g_RealDxgiProcs[7]) {
+                ((PFN_SetAppCompatStringPointer)g_RealDxgiProcs[7])(g_PendingAppCompatLen, g_PendingAppCompatPtr);
+            }
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+extern "C" void __stdcall EnsureRealDxgi() {
+    InitOnceExecuteOnce(&g_RealDxgiOnce, InitRealDxgiProcsCallback, nullptr, nullptr);
+}
+
+static BOOL CALLBACK InitModSuiteCallback(PINIT_ONCE, PVOID, PVOID*) {
+    EnsureRealDxgi();
     QueryPerformanceFrequency(&g_QpcFreq);
     HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
     if (hNtdll) {
@@ -5032,39 +5093,32 @@ static BOOL CALLBACK InitRealDxgiCallback(PINIT_ONCE, PVOID, PVOID*) {
     if (!g_BypassProcess) {
         // Pin dxgi.dll in process so trampolines in bf3.exe / vu-core.dll / user32.dll can never dangle
         HMODULE pinnedSelf = nullptr;
-        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                           (LPCWSTR)&InitRealDxgiCallback, &pinnedSelf);
-        LoadConfigIni();
-    }
-
-    wchar_t sysDir[MAX_PATH] = { 0 };
-    GetSystemDirectoryW(sysDir, MAX_PATH);
-    wchar_t dxgiPath[MAX_PATH] = { 0 };
-    _snwprintf_s(dxgiPath, _TRUNCATE, L"%s\\dxgi.dll", sysDir);
-
-    g_RealDxgi = LoadLibraryW(dxgiPath);
-    if (g_RealDxgi) {
-        for (int i = 0; i < 19; ++i) {
-            g_RealDxgiProcs[i] = GetProcAddress(g_RealDxgi, kDxgiExportNames[i]);
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                               (LPCWSTR)&InitModSuiteCallback, &pinnedSelf) && pinnedSelf) {
+            g_SelfModule = pinnedSelf;
         }
-    }
-    if (!g_BypassProcess) {
-        WriteLog("[INIT] === Session BF3 v3.1 Native DX12 DLSS 4 DLAA + Pre-HUD Suite (enabled=%d, aa=%d, preset=%d, cas=%.2f, hideHeadless=%d, sanitizeModes=%d) ===",
-                 g_Cfg.enabled ? 1 : 0, g_Cfg.aaMode, g_Cfg.dlssPreset, g_Cfg.casSharpness,
-                 g_Cfg.hideOutputlessAdapters ? 1 : 0, g_Cfg.sanitizeModeList ? 1 : 0);
+        if (InterlockedCompareExchange(&g_CrtInitialized, 0, 0) != 0) {
+            LoadConfigIni();
+            WriteLog("[INIT] === Session BF3 v3.1 Native DX12 DLSS 4 DLAA + Pre-HUD Suite (enabled=%d, aa=%d, preset=%d, cas=%.2f, hideHeadless=%d, sanitizeModes=%d) ===",
+                     g_Cfg.enabled ? 1 : 0, g_Cfg.aaMode, g_Cfg.dlssPreset, g_Cfg.casSharpness,
+                     g_Cfg.hideOutputlessAdapters ? 1 : 0, g_Cfg.sanitizeModeList ? 1 : 0);
+        }
     }
     return TRUE;
 }
 
-extern "C" void __stdcall EnsureRealDxgi() {
-    InitOnceExecuteOnce(&g_InitOnce, InitRealDxgiCallback, nullptr, nullptr);
+static void EnsureModInitialized() {
+    EnsureRealDxgi();
+    if (InterlockedCompareExchange(&g_CrtInitialized, 0, 0) != 0) {
+        InitOnceExecuteOnce(&g_ModInitOnce, InitModSuiteCallback, nullptr, nullptr);
+    }
 }
 
 typedef HRESULT (WINAPI *PFN_CreateDXGIFactory)(REFIID, void**);
 typedef HRESULT (WINAPI *PFN_CreateDXGIFactory2)(UINT, REFIID, void**);
 
 extern "C" HRESULT WINAPI Proxy_CreateDXGIFactory(REFIID riid, void** ppFactory) {
-    EnsureRealDxgi();
+    EnsureModInitialized();
     PFN_CreateDXGIFactory fn = (PFN_CreateDXGIFactory)g_RealDxgiProcs[11];
     if (!fn) return E_FAIL;
     HRESULT hr = fn(riid, ppFactory);
@@ -5073,7 +5127,7 @@ extern "C" HRESULT WINAPI Proxy_CreateDXGIFactory(REFIID riid, void** ppFactory)
 }
 
 extern "C" HRESULT WINAPI Proxy_CreateDXGIFactory1(REFIID riid, void** ppFactory) {
-    EnsureRealDxgi();
+    EnsureModInitialized();
     PFN_CreateDXGIFactory fn = (PFN_CreateDXGIFactory)g_RealDxgiProcs[9];
     if (!fn) return E_FAIL;
     HRESULT hr = fn(riid, ppFactory);
@@ -5082,7 +5136,7 @@ extern "C" HRESULT WINAPI Proxy_CreateDXGIFactory1(REFIID riid, void** ppFactory
 }
 
 extern "C" HRESULT WINAPI Proxy_CreateDXGIFactory2(UINT Flags, REFIID riid, void** ppFactory) {
-    EnsureRealDxgi();
+    EnsureModInitialized();
     PFN_CreateDXGIFactory2 fn = (PFN_CreateDXGIFactory2)g_RealDxgiProcs[10];
     if (!fn) return E_FAIL;
     HRESULT hr = fn(Flags, riid, ppFactory);
@@ -5103,6 +5157,17 @@ extern "C" HRESULT WINAPI Proxy_CreateDXGIFactory2(UINT Flags, REFIID riid, void
         __asm { jmp dword ptr [g_RealDxgiProcs + idx * 4] } \
     }
 
+extern "C" HRESULT WINAPI Proxy_SetAppCompatStringPointer(SIZE_T Size, const char* Str) {
+    PFN_SetAppCompatStringPointer fn = (PFN_SetAppCompatStringPointer)g_RealDxgiProcs[7];
+    if (fn) {
+        return fn(Size, Str);
+    }
+    g_PendingAppCompatLen = Size;
+    g_PendingAppCompatPtr = Str;
+    InterlockedExchange(&g_HasPendingAppCompat, 1);
+    return S_OK;
+}
+
 DEFINE_DXGI_PASSTHROUGH(0,  ApplyCompatResolutionQuirking)
 DEFINE_DXGI_PASSTHROUGH(1,  CompatString)
 DEFINE_DXGI_PASSTHROUGH(2,  CompatValue)
@@ -5110,7 +5175,6 @@ DEFINE_DXGI_PASSTHROUGH(3,  DXGIDumpJournal)
 DEFINE_DXGI_PASSTHROUGH(4,  PIXBeginCapture)
 DEFINE_DXGI_PASSTHROUGH(5,  PIXEndCapture)
 DEFINE_DXGI_PASSTHROUGH(6,  PIXGetCaptureState)
-DEFINE_DXGI_PASSTHROUGH(7,  SetAppCompatStringPointer)
 DEFINE_DXGI_PASSTHROUGH(8,  UpdateHMDEmulationStatus)
 DEFINE_DXGI_PASSTHROUGH(12, DXGID3D10CreateDevice)
 DEFINE_DXGI_PASSTHROUGH(13, DXGID3D10CreateLayeredDevice)
@@ -5123,6 +5187,7 @@ DEFINE_DXGI_PASSTHROUGH(18, DXGIReportAdapterConfiguration)
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpReserved*/) {
     if (ul_reason_for_call == DLL_PROCESS_ATTACH) {
         g_SelfModule = hModule;
+        InterlockedExchange(&g_CrtInitialized, 1);
         DisableThreadLibraryCalls(hModule);
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
         // Loader-lock safe non-blocking shutdown hint (zero waits, zero COM Release calls!)

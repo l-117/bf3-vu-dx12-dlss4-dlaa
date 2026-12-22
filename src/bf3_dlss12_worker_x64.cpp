@@ -192,12 +192,16 @@ struct NvmlTelemetryContext {
     PFN_nvmlDeviceGetClockInfo        fnGetClock   = nullptr;
     void*                             nvmlDev      = nullptr;
     Bf3DlaaShm*                       shm          = nullptr;
+    DXGI_ADAPTER_DESC1                savedAdDesc  = {};
     HANDLE                            hStopEvt     = nullptr;
     HANDLE                            hThread      = nullptr;
+    bool                              configured   = false;
+    bool                              started      = false;
     bool                              nvmlInited   = false;
 
     void SampleOnce() {
         if (!nvmlDev || !shm) return;
+        if (InterlockedCompareExchange((volatile LONG*)&shm->nvTelemetryEnable, 0, 0) == 0) return;
         NvmlUtilization u = {};
         unsigned int tempC = 0, powerMw = 0, clockMhz = 0;
         bool okUtil = (fnGetUtil && fnGetUtil(nvmlDev, &u) == 0);
@@ -215,14 +219,25 @@ struct NvmlTelemetryContext {
         NvmlTelemetryContext* ctx = (NvmlTelemetryContext*)param;
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         ctx->SampleOnce();
-        while (WaitForSingleObject(ctx->hStopEvt, 400) == WAIT_TIMEOUT) {
+        while (WaitForSingleObject(ctx->hStopEvt, 1500) == WAIT_TIMEOUT) {
             ctx->SampleOnce();
         }
         return 0;
     }
 
-    void Start(const DXGI_ADAPTER_DESC1& adDesc, Bf3DlaaShm* targetShm) {
-        if (adDesc.VendorId != 0x10DE || !targetShm) return;
+    void Configure(const DXGI_ADAPTER_DESC1& adDesc, Bf3DlaaShm* targetShm) {
+        savedAdDesc = adDesc;
+        shm = targetShm;
+        configured = (adDesc.VendorId == 0x10DE && targetShm != nullptr);
+        if (configured && InterlockedCompareExchange((volatile LONG*)&targetShm->nvTelemetryEnable, 0, 0) != 0) {
+            EnsureStarted();
+        }
+    }
+
+    void EnsureStarted() {
+        if (started || !configured || !shm) return;
+        started = true;
+        const DXGI_ADAPTER_DESC1& adDesc = savedAdDesc;
         hNvml = LoadLibraryW(L"nvml.dll");
         if (!hNvml) return;
 
@@ -262,7 +277,6 @@ struct NvmlTelemetryContext {
         if (!nvmlDev) nvmlDev = fallbackDev;
         if (!nvmlDev) return;
 
-        shm = targetShm;
         hStopEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!hStopEvt) return;
         hThread = CreateThread(nullptr, 0, &NvmlTelemetryContext::ThreadProc, this, 0, nullptr);
@@ -651,7 +665,7 @@ int wmain(int argc, wchar_t** argv) {
     WorkerLog("[INIT] === Session Native x64 DX12 Worker attached to %s (LUID=%08X:%08X, ParentPID=%u, OfficialNvIndicator=%u) ===",
               gpuName, (unsigned)shm->adapterLuidHigh, shm->adapterLuidLow, shm->parentPid, shm->showNgxIndicator);
 
-    g_NvmlCtx.Start(adDesc, shm);
+    g_NvmlCtx.Configure(adDesc, shm);
 
     HRESULT hrDev = D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&ws.dev));
     SafeRelease(ad);
@@ -883,6 +897,10 @@ int wmain(int argc, wchar_t** argv) {
         }
         const Bf3DlaaFrameParams fp = shm->frames[tgt & 3u];
 
+        const bool telemetryEnabled = InterlockedCompareExchange((volatile LONG*)&shm->nvTelemetryEnable, 0, 0) != 0;
+        if (telemetryEnabled && !g_NvmlCtx.started) {
+            g_NvmlCtx.EnsureStarted();
+        }
         if (ws.tsPendingFenceVal > 0 && ws.tsReadback && ws.gpuFreq > 0 &&
             ws.localFence->GetCompletedValue() >= ws.tsPendingFenceVal) {
             uint64_t* ts = nullptr;
@@ -897,7 +915,7 @@ int wmain(int argc, wchar_t** argv) {
             }
             ws.tsPendingFenceVal = 0;
         }
-        bool profileThisFrame = (ws.tsPendingFenceVal == 0) && ((tgt % 16ULL) == 1ULL) &&
+        bool profileThisFrame = telemetryEnabled && (ws.tsPendingFenceVal == 0) && ((tgt % 16ULL) == 1ULL) &&
                                 ws.tsHeap && ws.tsReadback && ws.gpuFreq > 0;
 
         if (FAILED(ws.queue->Wait(ws.fenceIn, tgt)) ||
