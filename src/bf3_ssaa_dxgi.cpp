@@ -72,6 +72,8 @@ struct SsaaConfig {
     bool exposeVirtualResolutions = false;
     bool hideOutputlessAdapters = true;
     bool sanitizeModeList = true;
+    bool dlssLdrSrgbInput = true;      // 1 = Feed post-tonemap sRGB [0,1] into DLSS LDR (NVIDIA spec), 0 = Feed linear [0,1]
+    bool nearWeaponAttenuation = true; // 1 = Attenuate <0.52m MV when shared [0,1] depth lacks split weapon viewport
     int aaMode = 4;
     int dlssPreset = 11;        // 11 = DLSS 4 Transformer Preset K, 10 = Preset J, 5 = CNN Preset E
     int casPresetIdx = 2;       // 0 = 0%, 1 = 25%, 2 = 45%, 3 = 65%
@@ -147,6 +149,10 @@ static void SaveConfigIni() {
     WritePrivateProfileStringW(L"BF3_SSAA", L"AAMode", buf, g_Cfg.iniPath);
     _snwprintf_s(buf, _TRUNCATE, L"%d", g_Cfg.dlssPreset);
     WritePrivateProfileStringW(L"BF3_SSAA", L"DlssPreset", buf, g_Cfg.iniPath);
+    _snwprintf_s(buf, _TRUNCATE, L"%d", g_Cfg.dlssLdrSrgbInput ? 1 : 0);
+    WritePrivateProfileStringW(L"BF3_SSAA", L"DlssLdrSrgbInput", buf, g_Cfg.iniPath);
+    _snwprintf_s(buf, _TRUNCATE, L"%d", g_Cfg.nearWeaponAttenuation ? 1 : 0);
+    WritePrivateProfileStringW(L"BF3_SSAA", L"NearWeaponAttenuation", buf, g_Cfg.iniPath);
     _snwprintf_s(buf, _TRUNCATE, L"%.2f", g_Cfg.casSharpness);
     WritePrivateProfileStringW(L"BF3_SSAA", L"CasSharpness", buf, g_Cfg.iniPath);
     _snwprintf_s(buf, _TRUNCATE, L"%d", g_Cfg.osdMode);
@@ -197,6 +203,8 @@ static void LoadConfigIni() {
 
     g_Cfg.dlssPreset = GetPrivateProfileIntW(L"BF3_SSAA", L"DlssPreset", 11, g_Cfg.iniPath);
     if (g_Cfg.dlssPreset < 0 || g_Cfg.dlssPreset > 15) g_Cfg.dlssPreset = 11;
+    g_Cfg.dlssLdrSrgbInput = GetPrivateProfileIntW(L"BF3_SSAA", L"DlssLdrSrgbInput", 1, g_Cfg.iniPath) != 0;
+    g_Cfg.nearWeaponAttenuation = GetPrivateProfileIntW(L"BF3_SSAA", L"NearWeaponAttenuation", 1, g_Cfg.iniPath) != 0;
 
     wchar_t casBuf[32] = { 0 };
     GetPrivateProfileStringW(L"BF3_SSAA", L"CasSharpness", L"0.45", casBuf, 32, g_Cfg.iniPath);
@@ -681,6 +689,7 @@ static ID3D11DeviceContext4* g_Context4 = nullptr;
 static LUID g_AdapterLuid = {};
 static DXGI_FORMAT g_AppFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 static bool g_UseHardwareSrgbSrv = true;
+static bool g_PipelineActive = false;
 
 // Virtual 3D/UI BackBuffer (VirtW x VirtH)
 static ID3D11Texture2D* g_VirtualBackBuffer = nullptr;
@@ -754,6 +763,8 @@ static double g_LastTimeoutLogQpcMs = 0.0;
 static bool g_WorkerFailedPermanently = false;
 static bool g_PendingBridgeCheck = false;
 static bool g_PendingWorkerRestart = false;
+static volatile LONG g_WorkerKnownDead = 0;
+static int g_LastPushedTelemetryEnable = -1;
 
 static ID3D11Texture2D* g_SharedColorTex = nullptr;
 static ID3D11Texture2D* g_SharedDepthTex = nullptr;
@@ -835,6 +846,9 @@ static constexpr int kJitterTableSlots = 16;
 static SRWLOCK g_CamLock = SRWLOCK_INIT;
 static uint32_t g_JitterPhase = 0;
 static uint64_t g_SimCamSeq = 0;
+static uint64_t g_LastConsumedCamSeq = 0;
+static uint32_t g_StaleCamSeqFrames = 0;
+static bool g_RenderCamFreshThisFrame = false;
 static bool g_SimCamSnapConsumed = true;
 static CamFrameSnapshot g_SimCamSnap = {};
 static CamFrameSnapshot g_LatchedRenderCam = {};
@@ -914,12 +928,18 @@ static bool IsCursorVirtualizationActive() {
 }
 
 static bool IsDlaaWorkerProcessAlive() {
-    return g_WorkerProc != nullptr && WaitForSingleObject(g_WorkerProc, 0) == WAIT_TIMEOUT;
+    if (!g_WorkerProc) return false;
+    bool alive = (WaitForSingleObject(g_WorkerProc, 0) == WAIT_TIMEOUT);
+    if (!alive) {
+        InterlockedExchange(&g_WorkerKnownDead, 1);
+    }
+    return alive;
 }
 
 static bool IsDlaaWorkerReady() {
     Bf3DlaaShm* shm = g_Shm;
     if (!shm || !g_Context4 || !g_WorkerProc) return false;
+    if (InterlockedCompareExchange(&g_WorkerKnownDead, 0, 0) != 0) return false;
     if (shm->workerState != BF3_DLAA_STATE_READY) return false;
     uint64_t ack = (uint64_t)InterlockedCompareExchange64((volatile LONG64*)&shm->commandAck, 0, 0);
     if (ack != g_DlaaCmdSeq) return false;
@@ -1401,7 +1421,7 @@ struct PrepOut {
 };
 
 float2 EvalCameraMotionVec(int2 px, float zHw) {
-    if (HasMotionVecs == 0) return float2(0.0f, 0.0f);
+    if ((HasMotionVecs & 1) == 0) return float2(0.0f, 0.0f);
     if (WeaponCutoffZ > 0.0005f && zHw <= WeaponCutoffZ + 0.0001f) {
         return float2(0.0f, 0.0f);
     }
@@ -1410,7 +1430,7 @@ float2 EvalCameraMotionVec(int2 px, float zHw) {
 
     // Near-camera 1P weapon receiver attenuation when engine uses shared [0, 1] depth
     float fgWeight = 1.0f;
-    if (WeaponCutoffZ <= 0.0005f && abs(ProjB) > 1e-5f) {
+    if ((HasMotionVecs & 2) != 0 && WeaponCutoffZ <= 0.0005f && abs(ProjB) > 1e-5f) {
         float denom = zNdc - ProjS * ProjA;
         if (abs(denom) > 1e-5f) {
             float viewDistM = abs(ProjB / denom);
@@ -1597,19 +1617,23 @@ static const char* kHlslSourcePart2 = R"HLSL(
 // Pre-HUD FidelityFX CAS + Linear->sRGB Writeback to VirtualBackBuffer (at VirtSize)
 float4 PS_CasWriteback(VSOut i) : SV_Target {
     int2 px = int2(i.pos.xy);
-    float3 e = max(0.0f, SrcTex.Load(int3(px, 0)).rgb);
+    float3 rawCenter = SrcTex.Load(int3(px, 0)).rgb;
+    if ((AaMode == 3 || CasSharpness <= 0.005f) && SrcIsHwSrgb == 0) {
+        return float4(saturate(rawCenter), 1.0f);
+    }
+    float3 e = DecodeToLinear(rawCenter);
     float3 outLin = e;
 
     if (AaMode != 3 && CasSharpness > 0.005f) {
         int2 maxPx = int2(VirtSize) - 1;
-        float3 a = max(0.0f, SrcTex.Load(int3(clamp(px + int2(-1, -1), int2(0,0), maxPx), 0)).rgb);
-        float3 b = max(0.0f, SrcTex.Load(int3(clamp(px + int2( 0, -1), int2(0,0), maxPx), 0)).rgb);
-        float3 c = max(0.0f, SrcTex.Load(int3(clamp(px + int2( 1, -1), int2(0,0), maxPx), 0)).rgb);
-        float3 d = max(0.0f, SrcTex.Load(int3(clamp(px + int2(-1,  0), int2(0,0), maxPx), 0)).rgb);
-        float3 f = max(0.0f, SrcTex.Load(int3(clamp(px + int2( 1,  0), int2(0,0), maxPx), 0)).rgb);
-        float3 g = max(0.0f, SrcTex.Load(int3(clamp(px + int2(-1,  1), int2(0,0), maxPx), 0)).rgb);
-        float3 h = max(0.0f, SrcTex.Load(int3(clamp(px + int2( 0,  1), int2(0,0), maxPx), 0)).rgb);
-        float3 j = max(0.0f, SrcTex.Load(int3(clamp(px + int2( 1,  1), int2(0,0), maxPx), 0)).rgb);
+        float3 a = DecodeToLinear(SrcTex.Load(int3(clamp(px + int2(-1, -1), int2(0,0), maxPx), 0)).rgb);
+        float3 b = DecodeToLinear(SrcTex.Load(int3(clamp(px + int2( 0, -1), int2(0,0), maxPx), 0)).rgb);
+        float3 c = DecodeToLinear(SrcTex.Load(int3(clamp(px + int2( 1, -1), int2(0,0), maxPx), 0)).rgb);
+        float3 d = DecodeToLinear(SrcTex.Load(int3(clamp(px + int2(-1,  0), int2(0,0), maxPx), 0)).rgb);
+        float3 f = DecodeToLinear(SrcTex.Load(int3(clamp(px + int2( 1,  0), int2(0,0), maxPx), 0)).rgb);
+        float3 g = DecodeToLinear(SrcTex.Load(int3(clamp(px + int2(-1,  1), int2(0,0), maxPx), 0)).rgb);
+        float3 h = DecodeToLinear(SrcTex.Load(int3(clamp(px + int2( 0,  1), int2(0,0), maxPx), 0)).rgb);
+        float3 j = DecodeToLinear(SrcTex.Load(int3(clamp(px + int2( 1,  1), int2(0,0), maxPx), 0)).rgb);
 
         float3 mnRGB  = min(min(min(d, e), min(f, b)), h);
         float3 mnRGB2 = min(mnRGB, min(min(a, c), min(g, j)));
@@ -1728,11 +1752,12 @@ float3 ApplyToastOverlay(float3 srgb, int2 px) {
         return srgb;
     }
 
-    int sc = (PhysSize.y >= 1800.0f) ? 2 : 1;
+    uint shift = (PhysSize.y >= 1800.0f) ? 1u : 0u;
+    int sc = int(1u << shift);
     int rawLx = px.x - OsdRect.x;
     int rawLy = px.y - OsdRect.y;
-    int lx = rawLx / sc;
-    int ly = rawLy / sc;
+    int lx = int(uint(rawLx) >> shift);
+    int ly = int(uint(rawLy) >> shift);
 
     float3 accentRgb = (ToastState > 0.5f) ? float3(0.10f, 0.94f, 0.68f)
                      : ((ToastState < -0.5f) ? float3(0.48f, 0.52f, 0.56f) : float3(0.95f, 0.74f, 0.22f));
@@ -2105,8 +2130,59 @@ static void ReleaseSharedBridgeResources() {
     g_WorkerCmdSentQpcMs = 0.0;
 }
 
+static void SyncTelemetryEnableToWorker(bool forcePush) {
+    Bf3DlaaShm* shm = g_Shm;
+    if (!shm) {
+        g_LastPushedTelemetryEnable = -1;
+        return;
+    }
+    const int want = (g_Cfg.osdMode != 0) ? 1 : 0;
+    if (!forcePush && want == g_LastPushedTelemetryEnable) {
+        return;
+    }
+    g_LastPushedTelemetryEnable = want;
+    InterlockedExchange((volatile LONG*)&shm->nvTelemetryValid, 0);
+    InterlockedExchange((volatile LONG*)&shm->lastGpuMs, 0);
+    g_OsdDisplayedGpuMs = 0.0f;
+    g_OsdGpuMsAccum = 0.0f;
+    g_OsdGpuMsSamples = 0;
+    InterlockedExchange((volatile LONG*)&shm->nvTelemetryEnable, want);
+    if (g_WakeEvent) {
+        SetEvent(g_WakeEvent);
+    }
+}
+
+struct RetiredWorkerHandles {
+    Bf3DlaaShm* shm;
+    HANDLE shmHandle;
+    HANDLE wakeEvent;
+    HANDLE workerProc;
+};
+
+static DWORD WINAPI RetireWorkerCleanupThreadProc(LPVOID param) {
+    RetiredWorkerHandles* h = (RetiredWorkerHandles*)param;
+    if (!h) return 0;
+    if (h->shm && h->wakeEvent && h->workerProc) {
+        InterlockedExchange((volatile LONG*)&h->shm->command, BF3_DLAA_CMD_SHUTDOWN);
+        SetEvent(h->wakeEvent);
+        WaitForSingleObject(h->workerProc, 800);
+    }
+    if (h->workerProc && WaitForSingleObject(h->workerProc, 0) == WAIT_TIMEOUT) {
+        TerminateProcess(h->workerProc, 0);
+        WaitForSingleObject(h->workerProc, 200);
+    }
+    if (h->workerProc) CloseHandle(h->workerProc);
+    if (h->shm) UnmapViewOfFile(h->shm);
+    if (h->shmHandle) CloseHandle(h->shmHandle);
+    if (h->wakeEvent) CloseHandle(h->wakeEvent);
+    HeapFree(GetProcessHeap(), 0, h);
+    return 0;
+}
+
 static void ShutdownDlaaWorker() {
     Bf3DlaaShm* shm = (Bf3DlaaShm*)InterlockedExchangePointer((PVOID volatile*)&g_Shm, nullptr);
+    g_LastPushedTelemetryEnable = -1;
+    InterlockedExchange(&g_WorkerKnownDead, 1);
     RefreshTemporalJitterFlag();
     if (shm && g_WakeEvent && g_WorkerProc) {
         InterlockedExchange((volatile LONG*)&shm->command, BF3_DLAA_CMD_SHUTDOWN);
@@ -2125,6 +2201,51 @@ static void ShutdownDlaaWorker() {
     SafeCloseHandle(g_WakeEvent);
     SafeCloseHandle(g_JobObj);
     ReleaseSharedBridgeResources();
+}
+
+static void RetireDlaaWorkerAsync() {
+    Bf3DlaaShm* shm = (Bf3DlaaShm*)InterlockedExchangePointer((PVOID volatile*)&g_Shm, nullptr);
+    HANDLE shmHandle = g_ShmHandle; g_ShmHandle = nullptr;
+    HANDLE wakeEvent = g_WakeEvent; g_WakeEvent = nullptr;
+    HANDLE workerProc = g_WorkerProc; g_WorkerProc = nullptr;
+    g_LastPushedTelemetryEnable = -1;
+    InterlockedExchange(&g_WorkerKnownDead, 1);
+    RefreshTemporalJitterFlag();
+    ReleaseSharedBridgeResources();
+
+    if (!shm && !shmHandle && !wakeEvent && !workerProc) {
+        return;
+    }
+    if (shm && wakeEvent) {
+        InterlockedExchange((volatile LONG*)&shm->command, BF3_DLAA_CMD_SHUTDOWN);
+        SetEvent(wakeEvent);
+    }
+
+    RetiredWorkerHandles* pkg = (RetiredWorkerHandles*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(RetiredWorkerHandles));
+    if (pkg) {
+        pkg->shm = shm;
+        pkg->shmHandle = shmHandle;
+        pkg->wakeEvent = wakeEvent;
+        pkg->workerProc = workerProc;
+        HANDLE hCleanup = CreateThread(nullptr, 0, &RetireWorkerCleanupThreadProc, pkg, 0, nullptr);
+        if (hCleanup) {
+            CloseHandle(hCleanup);
+            return;
+        }
+        RetireWorkerCleanupThreadProc(pkg);
+        return;
+    }
+
+    if (workerProc) {
+        if (WaitForSingleObject(workerProc, 800) == WAIT_TIMEOUT) {
+            TerminateProcess(workerProc, 0);
+            WaitForSingleObject(workerProc, 200);
+        }
+        CloseHandle(workerProc);
+    }
+    if (shm) UnmapViewOfFile(shm);
+    if (shmHandle) CloseHandle(shmHandle);
+    if (wakeEvent) CloseHandle(wakeEvent);
 }
 
 static ID3D11Texture2D* CreateSharedNtTex2D(UINT w, UINT h, DXGI_FORMAT fmt, UINT bindFlags, HANDLE* outNtHandle) {
@@ -2320,7 +2441,7 @@ static bool RebuildOrRebindDlaaBridge() {
     shm->hFenceOut32     = (uint32_t)(uintptr_t)g_NtFOut;
     shm->createFlags     = g_CurrentNgxFlags;
     shm->showNgxIndicator= g_Cfg.nvDlssIndicator ? 1u : 0u;
-    InterlockedExchange((volatile LONG*)&shm->nvTelemetryEnable, (g_Cfg.osdMode != 0) ? 1 : 0);
+    SyncTelemetryEnableToWorker(true);
     InterlockedExchange64((volatile LONG64*)&shm->targetFrame, 0);
     InterlockedExchange64((volatile LONG64*)&shm->claimedFrame, 0);
     InterlockedExchange64((volatile LONG64*)&shm->submittedFrame, 0);
@@ -2368,6 +2489,7 @@ static bool RebuildOrRebindDlaaBridge() {
             return false;
         }
         if (g_JobObj) AssignProcessToJobObject(g_JobObj, pi.hProcess);
+        InterlockedExchange(&g_WorkerKnownDead, 0);
         ResumeThread(pi.hThread);
         CloseHandle(pi.hThread);
         g_WorkerProc = pi.hProcess;
@@ -2526,7 +2648,8 @@ static void __fastcall Hook_RenderView_UpdateMatrices(void* rv, void* /*edxUnuse
         return;
     }
 
-    bool isAuthoritativeWorldView = (rv == mainRv) || (!mainRv);
+    const bool isMainSimView = (mainRv != nullptr && rv == mainRv);
+    bool isAuthoritativeWorldView = isMainSimView;
     if (!isAuthoritativeWorldView && mainRv) {
         Mat4f* mainProj = (Mat4f*)((uint8_t*)mainRv + 0x2C0);
         if (fabsf(pProj->m[0][0] - mainProj->m[0][0]) < 0.01f &&
@@ -2536,8 +2659,11 @@ static void __fastcall Hook_RenderView_UpdateMatrices(void* rv, void* /*edxUnuse
             isAuthoritativeWorldView = true;
         }
     }
+    if (!isAuthoritativeWorldView) {
+        ReleaseSRWLockExclusive(&g_CamLock);
+        return;
+    }
 
-    bool isMainSimView = (rv == mainRv) || (!mainRv);
     bool jitterEnabled = InterlockedCompareExchange(&g_TemporalJitterFlag, 0, 0) != 0;
 
     // Advance Halton phase once per pipelined Simulation frame as soon as previous frame was latched by Render
@@ -2653,11 +2779,25 @@ static void __fastcall Hook_RenderView_UpdateMatrices(void* rv, void* /*edxUnuse
 
 static void LatchRenderCameraIfNeeded() {
     if (g_RenderCamLatchedThisFrame) return;
+    void* mainRv = GetMainRenderView();
     AcquireSRWLockExclusive(&g_CamLock);
-    if (g_SimCamSnap.valid) {
-        g_LatchedRenderCam = g_SimCamSnap;
-        g_SimCamSnapConsumed = true;
-        g_RenderCamLatchedThisFrame = true;
+    if (!mainRv) {
+        g_SimCamSnap.valid = false;
+        g_StaleCamSeqFrames = 0;
+    } else if (g_SimCamSnap.valid) {
+        bool isFreshSeq = (g_SimCamSnap.seq != g_LastConsumedCamSeq);
+        if (isFreshSeq) {
+            g_LastConsumedCamSeq = g_SimCamSnap.seq;
+            g_StaleCamSeqFrames = 0;
+        } else if (g_StaleCamSeqFrames < 100u) {
+            ++g_StaleCamSeqFrames;
+        }
+        if (g_StaleCamSeqFrames <= 2u) {
+            g_LatchedRenderCam = g_SimCamSnap;
+            g_RenderCamFreshThisFrame = isFreshSeq;
+            g_SimCamSnapConsumed = true;
+            g_RenderCamLatchedThisFrame = true;
+        }
     }
     ReleaseSRWLockExclusive(&g_CamLock);
 }
@@ -2804,7 +2944,7 @@ static void EndFrameLatencyMeasurementBeforePresent() {
 }
 
 static void ResetOsdFrameMetrics() {
-    g_OsdFpsWindowStartMs = GetQpcMs();
+    g_OsdFpsWindowStartMs = 0.0;
     g_OsdFpsAccumFrames   = 0;
     g_OsdDisplayedFps     = 0;
     g_OsdDisplayed1PctFps = 0;
@@ -2936,7 +3076,9 @@ static void BuildTopOsdStrip(OsdStripData& out) {
     }
 
     Bf3DlaaShm* shm = g_Shm;
-    if (shm && InterlockedCompareExchange((volatile LONG*)&shm->nvTelemetryValid, 0, 0) != 0) {
+    if (g_Cfg.osdMode != 0 && shm &&
+        InterlockedCompareExchange((volatile LONG*)&shm->nvTelemetryEnable, 0, 0) != 0 &&
+        InterlockedCompareExchange((volatile LONG*)&shm->nvTelemetryValid, 0, 0) != 0) {
         uint32_t gpuUtil = (uint32_t)InterlockedCompareExchange((volatile LONG*)&shm->nvGpuUtilPct, 0, 0);
         uint32_t gpuPwr  = (uint32_t)InterlockedCompareExchange((volatile LONG*)&shm->nvGpuPowerW, 0, 0);
         uint32_t gpuTmp  = (uint32_t)InterlockedCompareExchange((volatile LONG*)&shm->nvGpuTempC, 0, 0);
@@ -3052,7 +3194,7 @@ static void FillConstantBuffer(
     UINT depthSamples,
     const Mat4f& reprojMat,
     const Mat4f& unjitProj,
-    bool forceLinearInput,
+    int srcDecodeMode, // -1 = use g_UseHardwareSrgbSrv, 1 = source already in target space (no decode), 0 = software sRGB->Linear decode
     const OsdStripData* osd = nullptr)
 {
     D3D11_MAPPED_SUBRESOURCE mapped = {};
@@ -3070,9 +3212,9 @@ static void FillConstantBuffer(
     cb.casSharpness   = g_Cfg.casSharpness;
     cb.aaMode         = effectiveAaMode;
     cb.historyValid   = g_HistoryValid ? 1 : 0;
-    cb.srcIsHwSrgb    = (forceLinearInput || g_UseHardwareSrgbSrv) ? 1 : 0;
+    cb.srcIsHwSrgb    = (srcDecodeMode < 0) ? (g_UseHardwareSrgbSrv ? 1 : 0) : (srcDecodeMode != 0 ? 1 : 0);
     cb.toastAlpha     = toastAlpha;
-    cb.hasMotionVecs  = hasValidMvs ? 1 : 0;
+    cb.hasMotionVecs  = hasValidMvs ? (1 | (g_Cfg.nearWeaponAttenuation ? 2 : 0)) : 0;
     cb.jitterPx[0]    = jitterX;
     cb.jitterPx[1]    = jitterY;
     cb.worldMinZ      = worldMinZ;
@@ -3170,6 +3312,13 @@ static void ExecutePreHud3dReconstruction(bool allowTemporal) {
     if (frameGap) {
         g_PrevCameraValid = false;
         g_ForceDlaaReset = true;
+        if (!g_RenderCamFreshThisFrame) {
+            AcquireSRWLockExclusive(&g_CamLock);
+            g_SimCamSnap.valid = false;
+            ReleaseSRWLockExclusive(&g_CamLock);
+            camValidThisFrame = false;
+            hasValidDepthAndCam = false;
+        }
     }
 
     // True camera cut check (strictly decoupled from g_ForceDlaaReset so Mode 2 MV-TAA accumulates properly!)
@@ -3228,13 +3377,14 @@ static void ExecutePreHud3dReconstruction(bool allowTemporal) {
 
         // Path 1: Zero-Copy Native 64-bit DirectX 12 DLSS 4 Transformer DLAA on RTX 5090
         if (canAttemptDx12) {
+            const bool feedSrgbLdr = g_Cfg.dlssLdrSrgbInput && (g_VirtualUnormSRV != nullptr);
             FillConstantBuffer(0.0f, 4, true, cam.jitterX, cam.jitterY,
                                slotWorldMinZ, slotWorldMaxZ, slotWeaponMaxZ, bestDepthSamples,
-                               reprojMat, cam.unjitProj, false);
+                               reprojMat, cam.unjitProj, feedSrgbLdr ? 1 : -1);
 
             ID3D11RenderTargetView* prepRtvs[3] = { g_SharedColorRTV, g_SharedDepthRTV, g_SharedMVecsRTV };
             g_Context->OMSetRenderTargets(3, prepRtvs, nullptr);
-            ID3D11ShaderResourceView* prepSrvs[4] = { g_VirtualSRV, nullptr, nullptr, bestDepthSRV };
+            ID3D11ShaderResourceView* prepSrvs[4] = { feedSrgbLdr ? g_VirtualUnormSRV : g_VirtualSRV, nullptr, nullptr, bestDepthSRV };
             g_Context->PSSetShaderResources(0, 4, prepSrvs);
             g_Context->PSSetShader((bestDepthSamples > 1) ? g_PrepInputsMsaaPS : g_PrepInputsNoMsaaPS, nullptr, 0);
             g_Context->Draw(3, 0);
@@ -3287,8 +3437,8 @@ static void ExecutePreHud3dReconstruction(bool allowTemporal) {
                     }
 
                     if (!submitted) {
-                        // Atomically retract targetFrame if worker hasn't claimed it yet; otherwise quarantine shared textures
-                        InterlockedCompareExchange64((volatile LONG64*)&shm->targetFrame, (LONG64)(frameId - 1), (LONG64)frameId);
+                        // Atomically clear targetFrame to 0 (no pending work) so consecutive timeouts never revive frameId - 1
+                        InterlockedCompareExchange64((volatile LONG64*)&shm->targetFrame, 0, (LONG64)frameId);
                         uint64_t claimed = (uint64_t)InterlockedCompareExchange64((volatile LONG64*)&shm->claimedFrame, 0, 0);
                         if (claimed >= frameId) {
                             g_DlaaUnwaitedFrame = frameId;
@@ -3311,6 +3461,10 @@ static void ExecutePreHud3dReconstruction(bool allowTemporal) {
                         g_ForceDlaaReset = false;
                         g_HistoryValid = false; // Invalidate TAA history while DLSS is active
 
+                        // Decode DLSS sRGB LDR output -> Linear for FidelityFX CAS when feedSrgbLdr is enabled
+                        FillConstantBuffer(0.0f, 4, true, cam.jitterX, cam.jitterY,
+                                           slotWorldMinZ, slotWorldMaxZ, slotWeaponMaxZ, bestDepthSamples,
+                                           reprojMat, cam.unjitProj, feedSrgbLdr ? 0 : 1);
                         g_Context->OMSetRenderTargets(1, &g_VirtualUnormRTV, nullptr);
                         ID3D11ShaderResourceView* casSrvs[4] = { g_SharedOutSRV, nullptr, nullptr, nullptr };
                         g_Context->PSSetShaderResources(0, 4, casSrvs);
@@ -3338,7 +3492,7 @@ static void ExecutePreHud3dReconstruction(bool allowTemporal) {
             if (effectiveMode == 2 && hasValidDepthAndCam && g_LocalMVecsRTV && g_LocalMVecsSRV) {
                 FillConstantBuffer(0.0f, 2, true, cam.jitterX, cam.jitterY,
                                    slotWorldMinZ, slotWorldMaxZ, slotWeaponMaxZ, bestDepthSamples,
-                                   reprojMat, cam.unjitProj, false);
+                                   reprojMat, cam.unjitProj, -1);
                 g_Context->OMSetRenderTargets(1, &g_LocalMVecsRTV, nullptr);
                 ID3D11ShaderResourceView* mvSrvs[4] = { nullptr, nullptr, nullptr, bestDepthSRV };
                 g_Context->PSSetShaderResources(0, 4, mvSrvs);
@@ -3351,7 +3505,7 @@ static void ExecutePreHud3dReconstruction(bool allowTemporal) {
 
             FillConstantBuffer(0.0f, effectiveMode, builtLocalMvs, cam.jitterX, cam.jitterY,
                                slotWorldMinZ, slotWorldMaxZ, slotWeaponMaxZ, bestDepthSamples,
-                               reprojMat, cam.unjitProj, false);
+                               reprojMat, cam.unjitProj, -1);
 
             int histReadIdx = 1 - g_HistoryWriteIdx;
             g_Context->OMSetRenderTargets(1, &g_PostRTV, nullptr);
@@ -3374,6 +3528,12 @@ static void ExecutePreHud3dReconstruction(bool allowTemporal) {
                 g_HistoryValid = false;
             }
 
+            // g_PostSRV is already linear R16G16B16A16_FLOAT; ensure DecodeToLinear does not double-decode when !g_UseHardwareSrgbSrv
+            if (!g_UseHardwareSrgbSrv) {
+                FillConstantBuffer(0.0f, effectiveMode, builtLocalMvs, cam.jitterX, cam.jitterY,
+                                   slotWorldMinZ, slotWorldMaxZ, slotWeaponMaxZ, bestDepthSamples,
+                                   reprojMat, cam.unjitProj, 1);
+            }
             g_Context->OMSetRenderTargets(1, &g_VirtualUnormRTV, nullptr);
             ID3D11ShaderResourceView* casSrvs[4] = { g_PostSRV, nullptr, nullptr, nullptr };
             g_Context->PSSetShaderResources(0, 4, casSrvs);
@@ -3573,11 +3733,16 @@ static void ReleaseRenderBuffers() {
     }
     SafeRelease(g_RealBackBufferRTV);
     ReleaseDepthCache();
+    g_PipelineActive = false;
     g_CanFastCopyPresent = false;
     g_HistoryValid = false;
     g_PrevCameraValid = false;
     g_ForceDlaaReset = true;
     g_LastTemporalPresentFrame = 0;
+    AcquireSRWLockExclusive(&g_CamLock);
+    g_SimCamSnap.valid = false;
+    g_StaleCamSeqFrames = 0;
+    ReleaseSRWLockExclusive(&g_CamLock);
 }
 
 static void ReleaseAllD3dResources() {
@@ -3892,6 +4057,23 @@ static bool RebuildRenderBuffers(IDXGISwapChain* pSwapChain) {
     if (!g_Device || !pSwapChain) return false;
     ReleaseRenderBuffers();
 
+    auto rollbackToPassthrough = [&](const char* reason) -> bool {
+        WriteLog("[ERR] RebuildRenderBuffers failed (%s); falling back to native swapchain passthrough", reason);
+        ReleaseRenderBuffers();
+        g_VirtW = g_PhysW;
+        g_VirtH = g_PhysH;
+        if (g_HasCachedScDesc) {
+            g_CachedScDesc.BufferDesc.Width = (UINT)g_PhysW;
+            g_CachedScDesc.BufferDesc.Height = (UINT)g_PhysH;
+        }
+        RefreshTemporalJitterFlag();
+        return false;
+    };
+
+    if (!EnsureShadersCompiled()) {
+        return rollbackToPassthrough("EnsureShadersCompiled");
+    }
+
     D3D11_TEXTURE2D_DESC td = {};
     td.Width = (UINT)g_VirtW;
     td.Height = (UINT)g_VirtH;
@@ -3902,17 +4084,23 @@ static bool RebuildRenderBuffers(IDXGISwapChain* pSwapChain) {
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
 
-    if (FAILED(g_Device->CreateTexture2D(&td, nullptr, &g_VirtualBackBuffer)) || !g_VirtualBackBuffer) return false;
+    if (FAILED(g_Device->CreateTexture2D(&td, nullptr, &g_VirtualBackBuffer)) || !g_VirtualBackBuffer) {
+        return rollbackToPassthrough("g_VirtualBackBuffer");
+    }
 
     D3D11_SHADER_RESOURCE_VIEW_DESC srvd = {};
     srvd.Format = MakeSrgbSrvFormat(g_AppFormat, g_UseHardwareSrgbSrv);
     srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     srvd.Texture2D.MipLevels = 1;
-    if (FAILED(g_Device->CreateShaderResourceView(g_VirtualBackBuffer, &srvd, &g_VirtualSRV))) return false;
+    if (FAILED(g_Device->CreateShaderResourceView(g_VirtualBackBuffer, &srvd, &g_VirtualSRV))) {
+        return rollbackToPassthrough("g_VirtualSRV");
+    }
 
     D3D11_SHADER_RESOURCE_VIEW_DESC unormSrvd = srvd;
     unormSrvd.Format = MakeUnormFormat(g_AppFormat);
-    if (FAILED(g_Device->CreateShaderResourceView(g_VirtualBackBuffer, &unormSrvd, &g_VirtualUnormSRV))) return false;
+    if (FAILED(g_Device->CreateShaderResourceView(g_VirtualBackBuffer, &unormSrvd, &g_VirtualUnormSRV))) {
+        return rollbackToPassthrough("g_VirtualUnormSRV");
+    }
 
     D3D11_RENDER_TARGET_VIEW_DESC unormRtvd = {};
     unormRtvd.Format = MakeUnormFormat(g_AppFormat);
@@ -3921,7 +4109,9 @@ static bool RebuildRenderBuffers(IDXGISwapChain* pSwapChain) {
     HRESULT hrRtv = origCreateRtv
         ? origCreateRtv(g_Device, g_VirtualBackBuffer, &unormRtvd, &g_VirtualUnormRTV)
         : g_Device->CreateRenderTargetView(g_VirtualBackBuffer, &unormRtvd, &g_VirtualUnormRTV);
-    if (FAILED(hrRtv) || !g_VirtualUnormRTV) return false;
+    if (FAILED(hrRtv) || !g_VirtualUnormRTV) {
+        return rollbackToPassthrough("g_VirtualUnormRTV");
+    }
 
     // Local In-Process Motion-Vector Target (VirtW x VirtH, R16G16_FLOAT)
     D3D11_TEXTURE2D_DESC mvd = {};
@@ -3933,9 +4123,11 @@ static bool RebuildRenderBuffers(IDXGISwapChain* pSwapChain) {
     mvd.SampleDesc.Count = 1;
     mvd.Usage = D3D11_USAGE_DEFAULT;
     mvd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    if (FAILED(g_Device->CreateTexture2D(&mvd, nullptr, &g_LocalMVecsTex))) return false;
-    if (FAILED(g_Device->CreateRenderTargetView(g_LocalMVecsTex, nullptr, &g_LocalMVecsRTV))) return false;
-    if (FAILED(g_Device->CreateShaderResourceView(g_LocalMVecsTex, nullptr, &g_LocalMVecsSRV))) return false;
+    if (FAILED(g_Device->CreateTexture2D(&mvd, nullptr, &g_LocalMVecsTex)) ||
+        FAILED(g_Device->CreateRenderTargetView(g_LocalMVecsTex, nullptr, &g_LocalMVecsRTV)) ||
+        FAILED(g_Device->CreateShaderResourceView(g_LocalMVecsTex, nullptr, &g_LocalMVecsSRV))) {
+        return rollbackToPassthrough("g_LocalMVecsTex");
+    }
 
     // Pre-HUD intermediate & TAA history at VirtW x VirtH
     D3D11_TEXTURE2D_DESC hd = {};
@@ -3948,15 +4140,19 @@ static bool RebuildRenderBuffers(IDXGISwapChain* pSwapChain) {
     hd.Usage = D3D11_USAGE_DEFAULT;
     hd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
 
-    if (FAILED(g_Device->CreateTexture2D(&hd, nullptr, &g_PostTex))) return false;
-    if (FAILED(g_Device->CreateRenderTargetView(g_PostTex, nullptr, &g_PostRTV))) return false;
-    if (FAILED(g_Device->CreateShaderResourceView(g_PostTex, nullptr, &g_PostSRV))) return false;
+    if (FAILED(g_Device->CreateTexture2D(&hd, nullptr, &g_PostTex)) ||
+        FAILED(g_Device->CreateRenderTargetView(g_PostTex, nullptr, &g_PostRTV)) ||
+        FAILED(g_Device->CreateShaderResourceView(g_PostTex, nullptr, &g_PostSRV))) {
+        return rollbackToPassthrough("g_PostTex");
+    }
 
     D3D11_TEXTURE2D_DESC histDesc = hd;
     histDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     for (int i = 0; i < 2; ++i) {
-        if (FAILED(g_Device->CreateTexture2D(&histDesc, nullptr, &g_HistoryTex[i]))) return false;
-        if (FAILED(g_Device->CreateShaderResourceView(g_HistoryTex[i], nullptr, &g_HistorySRV[i]))) return false;
+        if (FAILED(g_Device->CreateTexture2D(&histDesc, nullptr, &g_HistoryTex[i])) ||
+            FAILED(g_Device->CreateShaderResourceView(g_HistoryTex[i], nullptr, &g_HistorySRV[i]))) {
+            return rollbackToPassthrough("g_HistoryTex");
+        }
     }
 
     PFN_ScGetBuffer origGetBuf = (PFN_ScGetBuffer)g_Vtbl_ScGetBuffer.GetOrig(pSwapChain);
@@ -3985,6 +4181,11 @@ static bool RebuildRenderBuffers(IDXGISwapChain* pSwapChain) {
         }
         pRealBB->Release(); // Keep zero extra public COM reference on swapchain buffer 0!
     }
+    if (!g_RealBackBufferRTV) {
+        return rollbackToPassthrough("g_RealBackBufferRTV");
+    }
+
+    g_PipelineActive = true;
 
     // Only spawn/rebind companion DX12 DLSS 4 worker when AAMode == 4 (Mode 2 runs 100% in-process!)
     if (g_Cfg.aaMode == 4) {
@@ -4001,10 +4202,10 @@ static bool RebuildRenderBuffers(IDXGISwapChain* pSwapChain) {
     }
     ResetOsdFrameMetrics();
     g_ToastStartTick = GetTickCount64();
-    WriteLog("[OK] v3.1 Pipeline ready: Virtual=%dx%d -> Physical=%dx%d | AA=%d DLSS_Preset=%d CAS=%.2f OSD=%d DX12Worker=%d",
-             g_VirtW, g_VirtH, g_PhysW, g_PhysH, g_Cfg.aaMode, g_Cfg.dlssPreset, g_Cfg.casSharpness, g_Cfg.osdMode,
-             IsDlaaWorkerReady() ? 1 : 0);
-    return g_RealBackBufferRTV != nullptr;
+    WriteLog("[OK] v3.1 Pipeline ready: Virtual=%dx%d -> Physical=%dx%d | AA=%d DLSS_Preset=%d LDR_sRGB=%d CAS=%.2f OSD=%d DX12Worker=%d",
+             g_VirtW, g_VirtH, g_PhysW, g_PhysH, g_Cfg.aaMode, g_Cfg.dlssPreset, g_Cfg.dlssLdrSrgbInput ? 1 : 0,
+             g_Cfg.casSharpness, g_Cfg.osdMode, IsDlaaWorkerReady() ? 1 : 0);
+    return true;
 }
 
 static ULONG STDMETHODCALLTYPE Hook_ScRelease(IDXGISwapChain* pThis) {
@@ -4023,7 +4224,7 @@ static ULONG STDMETHODCALLTYPE Hook_ScRelease(IDXGISwapChain* pThis) {
 static HRESULT STDMETHODCALLTYPE Hook_ScGetBuffer(IDXGISwapChain* pThis, UINT Buffer, REFIID riid, void** ppSurface) {
     PFN_ScGetBuffer orig = (PFN_ScGetBuffer)g_Vtbl_ScGetBuffer.GetOrig(pThis);
     if (!t_InInternalSwapChainCall && g_Cfg.enabled && pThis == g_ActiveSwapChain &&
-        Buffer == 0 && g_VirtualBackBuffer != nullptr) {
+        Buffer == 0 && g_PipelineActive && g_VirtualBackBuffer != nullptr) {
         return g_VirtualBackBuffer->QueryInterface(riid, ppSurface);
     }
     return orig(pThis, Buffer, riid, ppSurface);
@@ -4237,6 +4438,7 @@ static void PollHotkeys() {
             g_F11InspectArmed = false;
             g_F11ArmTick = 0;
         }
+        SyncTelemetryEnableToWorker(false);
         SaveConfigIni();
         WriteLog("[HOTKEY] OsdMode switched to %d", g_Cfg.osdMode);
     }
@@ -4295,6 +4497,7 @@ static void ResetPerFrameStateAndCollectStaleDepth() {
     InterlockedExchange(&g_RenderPost3dPhase, 0);
     g_PreHudProcessedThisFrame = false;
     g_RenderCamLatchedThisFrame = false;
+    g_RenderCamFreshThisFrame = false;
     g_SceneDepthCapturedThisFrame = false;
 
     const uint32_t curFrame = g_PresentFrameCount;
@@ -4360,7 +4563,16 @@ static HRESULT STDMETHODCALLTYPE Hook_ScPresent(IDXGISwapChain* pThis, UINT Sync
         }
     }
 
-    if (!g_VirtualBackBuffer || !g_RealBackBufferRTV || !g_Context || !EnsureShadersCompiled()) {
+    if (!g_PipelineActive || !g_VirtualBackBuffer || !g_RealBackBufferRTV || !g_Context || !EnsureShadersCompiled()) {
+        if (g_VirtualBackBuffer && g_RealBackBufferRTV && g_Context && g_CanFastCopyPresent) {
+            ID3D11Resource* realBB = nullptr;
+            g_RealBackBufferRTV->GetResource(&realBB);
+            if (realBB) {
+                ScopedTlsFlag internalGuard(t_InInternalContextCall);
+                g_Context->CopyResource(realBB, g_VirtualBackBuffer);
+                realBB->Release();
+            }
+        }
         ResetPerFrameStateAndCollectStaleDepth();
         ScopedTlsFlag scGuard(t_InInternalSwapChainCall);
         return orig(pThis, SyncInterval, Flags);
@@ -4369,8 +4581,11 @@ static HRESULT STDMETHODCALLTYPE Hook_ScPresent(IDXGISwapChain* pThis, UINT Sync
     const bool needDownsample = (g_VirtW != g_PhysW || g_VirtH != g_PhysH);
     const float toastAlpha = ComputeEffectiveOsdAlpha();
     const bool osdVisible = (toastAlpha > 0.001f);
-    if (g_Shm) {
-        InterlockedExchange((volatile LONG*)&g_Shm->nvTelemetryEnable, (g_Cfg.osdMode != 0) ? 1 : 0);
+    SyncTelemetryEnableToWorker(false);
+    if (g_Cfg.aaMode == 4 && g_WorkerProc && ((g_PresentFrameCount & 31u) == 0u || g_DlaaUnwaitedFrame > 0)) {
+        if (!IsDlaaWorkerProcessAlive()) {
+            g_PendingBridgeCheck = true;
+        }
     }
     OsdStripData osd = {};
     if (osdVisible) {
@@ -4401,7 +4616,7 @@ static HRESULT STDMETHODCALLTYPE Hook_ScPresent(IDXGISwapChain* pThis, UINT Sync
                 Mat4f ident = {};
                 ident.m[0][0] = ident.m[1][1] = ident.m[2][2] = ident.m[3][3] = 1.0f;
                 FillConstantBuffer(toastAlpha, g_Cfg.aaMode, false, 0.0f, 0.0f,
-                                   0.0f, 1.0f, 0.0f, 1, ident, ident, false, &osd);
+                                   0.0f, 1.0f, 0.0f, 1, ident, ident, -1, &osd);
 
                 g_Context->OMSetRenderTargets(1, &g_RealBackBufferRTV, nullptr);
                 ID3D11ShaderResourceView* srvs[4] = { g_VirtualUnormSRV, nullptr, nullptr, nullptr };
@@ -4424,7 +4639,7 @@ static HRESULT STDMETHODCALLTYPE Hook_ScPresent(IDXGISwapChain* pThis, UINT Sync
             Mat4f ident = {};
             ident.m[0][0] = ident.m[1][1] = ident.m[2][2] = ident.m[3][3] = 1.0f;
             FillConstantBuffer(toastAlpha, g_Cfg.aaMode, false, 0.0f, 0.0f,
-                               0.0f, 1.0f, 0.0f, 1, ident, ident, false,
+                               0.0f, 1.0f, 0.0f, 1, ident, ident, -1,
                                (toastAlpha > 0.001f) ? &osd : nullptr);
 
             g_Context->OMSetRenderTargets(1, &g_RealBackBufferRTV, nullptr);
@@ -4495,13 +4710,13 @@ static HRESULT STDMETHODCALLTYPE Hook_ScPresent(IDXGISwapChain* pThis, UINT Sync
         g_WorkerRetryFailures = 0;
         g_WorkerFailedPermanently = false;
         g_WorkerNextRetryQpcMs = 0.0;
-        ShutdownDlaaWorker();
+        RetireDlaaWorkerAsync();
         if (g_Cfg.aaMode == 4) {
             RebuildOrRebindDlaaBridge();
         }
     } else if (g_PendingBridgeCheck || g_WorkerInitInFlight) {
         g_PendingBridgeCheck = false;
-        if (g_Cfg.aaMode == 4 && !IsDlaaWorkerReady() && !g_WorkerFailedPermanently) {
+        if (g_Cfg.aaMode == 4 && !g_WorkerFailedPermanently) {
             RebuildOrRebindDlaaBridge();
         }
     }
@@ -4511,7 +4726,7 @@ static HRESULT STDMETHODCALLTYPE Hook_ScPresent(IDXGISwapChain* pThis, UINT Sync
 
 // ============================================================================
 // Proactive Options -> Video Freeze Shield + Pre-Cached Display Mode Sanitizer
-// - Hides headless/virtual 0-output adapters (PRO 6000, MuMu x2, Basic Render)
+// - Hides virtual/software & secondary headless compute GPUs while preserving MUX-less Optimus dGPUs
 // - Deduplicates 244 Scaling/Interlaced mode triplets -> ~35 clean progressive modes in RAM
 // - Keys g_ModeCache by HMONITOR + DeviceName + Registry Desktop Size (immune to IDXGIOutput* reuse!)
 // ============================================================================
@@ -4812,6 +5027,76 @@ static bool AdapterHasConnectedOutput(IDXGIAdapter* ad) {
     return false;
 }
 
+struct RawAdapterProbeInfo {
+    UINT vendorId = 0;
+    SIZE_T dedicatedVram = 0;
+    bool isSoftware = false;
+    bool hasOutput = false;
+};
+
+static void InspectAdapterCandidate(IDXGIAdapter* cand, RawAdapterProbeInfo& info) {
+    info = RawAdapterProbeInfo{};
+    if (!cand) return;
+    DXGI_ADAPTER_DESC desc = {};
+    if (SUCCEEDED(cand->GetDesc(&desc))) {
+        info.vendorId = desc.VendorId;
+        info.dedicatedVram = desc.DedicatedVideoMemory;
+        if (desc.VendorId == 0x1414) {
+            info.isSoftware = true;
+        }
+    }
+    IDXGIAdapter1* ad1 = nullptr;
+    if (SUCCEEDED(cand->QueryInterface(__uuidof(IDXGIAdapter1), (void**)&ad1)) && ad1) {
+        DXGI_ADAPTER_DESC1 desc1 = {};
+        if (SUCCEEDED(ad1->GetDesc1(&desc1)) && (desc1.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) {
+            info.isSoftware = true;
+        }
+        ad1->Release();
+    }
+    info.hasOutput = AdapterHasConnectedOutput(cand);
+}
+
+static void ComputeFilteredAdapterKeepMask(const RawAdapterProbeInfo* infos, UINT count, bool keepMask[32]) {
+    for (UINT i = 0; i < 32; ++i) keepMask[i] = false;
+    if (count == 0) return;
+
+    auto vendorHasDisplayOutput = [&](UINT vid) -> bool {
+        for (UINT i = 0; i < count; ++i) {
+            if (!infos[i].isSoftware && infos[i].hasOutput && infos[i].vendorId == vid) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    UINT keptCount = 0;
+    for (UINT i = 0; i < count; ++i) {
+        const RawAdapterProbeInfo& a = infos[i];
+        bool keep = false;
+        if (!a.isSoftware) {
+            if (a.hasOutput) {
+                keep = true;
+            } else {
+                // Preserve render-only discrete GPUs on MUX-less Optimus / hybrid laptops (e.g. iGPU has panel,
+                // NVIDIA/AMD dGPU has 0 outputs), while hiding secondary headless compute cards when the same
+                // vendor already drives a display (e.g. RTX 5090 w/ monitor + headless RTX PRO 6000) and hiding
+                // virtual/emulator display adapters (MuMu, Basic Render, etc.).
+                const bool isDiscreteHwVendor = (a.vendorId == 0x10DEu || a.vendorId == 0x1002u);
+                const bool hasRealDiscreteVram = (a.dedicatedVram >= (SIZE_T)(512ULL * 1024ULL * 1024ULL));
+                if (isDiscreteHwVendor && hasRealDiscreteVram && !vendorHasDisplayOutput(a.vendorId)) {
+                    keep = true;
+                }
+            }
+        }
+        keepMask[i] = keep;
+        if (keep) ++keptCount;
+    }
+
+    if (keptCount == 0) {
+        keepMask[0] = true;
+    }
+}
+
 static HRESULT STDMETHODCALLTYPE Hook_FactoryEnumAdapters(IDXGIFactory* pThis, UINT Adapter, IDXGIAdapter** ppAdapter) {
     PFN_FactoryEnumAdapters orig = (PFN_FactoryEnumAdapters)g_Vtbl_FactoryEnumAdapters.GetOrig(pThis);
     if (!ppAdapter) return DXGI_ERROR_INVALID_CALL;
@@ -4821,22 +5106,33 @@ static HRESULT STDMETHODCALLTYPE Hook_FactoryEnumAdapters(IDXGIFactory* pThis, U
         return hr;
     }
 
-    // Map logical Adapter index -> N-th physical adapter that actually owns at least 1 display output
-    UINT logicalIdx = 0;
+    RawAdapterProbeInfo infos[32] = {};
+    UINT rawCount = 0;
     for (UINT rawIdx = 0; rawIdx < 32; ++rawIdx) {
         IDXGIAdapter* cand = nullptr;
-        HRESULT hr = orig(pThis, rawIdx, &cand);
-        if (FAILED(hr) || !cand) break;
-        bool keep = AdapterHasConnectedOutput(cand) || (rawIdx == 0 && logicalIdx == 0 && Adapter == 0);
-        if (keep) {
-            if (logicalIdx == Adapter) {
-                g_Vtbl_AdapterEnumOutputs.Hook(cand, 7, &Hook_AdapterEnumOutputs);
-                *ppAdapter = cand;
+        if (FAILED(orig(pThis, rawIdx, &cand)) || !cand) break;
+        InspectAdapterCandidate(cand, infos[rawIdx]);
+        cand->Release();
+        ++rawCount;
+    }
+
+    bool keepMask[32] = {};
+    ComputeFilteredAdapterKeepMask(infos, rawCount, keepMask);
+
+    UINT logicalIdx = 0;
+    for (UINT rawIdx = 0; rawIdx < rawCount; ++rawIdx) {
+        if (!keepMask[rawIdx]) continue;
+        if (logicalIdx == Adapter) {
+            IDXGIAdapter* chosen = nullptr;
+            HRESULT hr = orig(pThis, rawIdx, &chosen);
+            if (SUCCEEDED(hr) && chosen) {
+                g_Vtbl_AdapterEnumOutputs.Hook(chosen, 7, &Hook_AdapterEnumOutputs);
+                *ppAdapter = chosen;
                 return S_OK;
             }
-            ++logicalIdx;
+            break;
         }
-        cand->Release();
+        ++logicalIdx;
     }
     *ppAdapter = nullptr;
     return DXGI_ERROR_NOT_FOUND;
@@ -4851,24 +5147,33 @@ static HRESULT STDMETHODCALLTYPE Hook_FactoryEnumAdapters1(IDXGIFactory1* pThis,
         return hr;
     }
 
-    UINT logicalIdx = 0;
+    RawAdapterProbeInfo infos[32] = {};
+    UINT rawCount = 0;
     for (UINT rawIdx = 0; rawIdx < 32; ++rawIdx) {
         IDXGIAdapter1* cand = nullptr;
-        HRESULT hr = orig(pThis, rawIdx, &cand);
-        if (FAILED(hr) || !cand) break;
-        DXGI_ADAPTER_DESC1 desc1 = {};
-        cand->GetDesc1(&desc1);
-        bool isSoftware = (desc1.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
-        bool keep = (!isSoftware && AdapterHasConnectedOutput(cand)) || (rawIdx == 0 && logicalIdx == 0 && Adapter == 0);
-        if (keep) {
-            if (logicalIdx == Adapter) {
-                g_Vtbl_AdapterEnumOutputs.Hook(cand, 7, &Hook_AdapterEnumOutputs);
-                *ppAdapter = cand;
+        if (FAILED(orig(pThis, rawIdx, &cand)) || !cand) break;
+        InspectAdapterCandidate(cand, infos[rawIdx]);
+        cand->Release();
+        ++rawCount;
+    }
+
+    bool keepMask[32] = {};
+    ComputeFilteredAdapterKeepMask(infos, rawCount, keepMask);
+
+    UINT logicalIdx = 0;
+    for (UINT rawIdx = 0; rawIdx < rawCount; ++rawIdx) {
+        if (!keepMask[rawIdx]) continue;
+        if (logicalIdx == Adapter) {
+            IDXGIAdapter1* chosen = nullptr;
+            HRESULT hr = orig(pThis, rawIdx, &chosen);
+            if (SUCCEEDED(hr) && chosen) {
+                g_Vtbl_AdapterEnumOutputs.Hook(chosen, 7, &Hook_AdapterEnumOutputs);
+                *ppAdapter = chosen;
                 return S_OK;
             }
-            ++logicalIdx;
+            break;
         }
-        cand->Release();
+        ++logicalIdx;
     }
     *ppAdapter = nullptr;
     return DXGI_ERROR_NOT_FOUND;
@@ -5017,7 +5322,6 @@ static HRESULT STDMETHODCALLTYPE Hook_FactoryCreateSwapChain(
 
     TryInstallFrostbiteHooks();
     RebuildRenderBuffers(g_ActiveSwapChain);
-    EnsureShadersCompiled();
     RefreshTemporalJitterFlag();
     return S_OK;
 }
@@ -5048,9 +5352,28 @@ static void HookFactoryInterfaces(void* pFactoryObj) {
 // System DXGI Loader & Export Forwarding
 // ============================================================================
 typedef HRESULT (WINAPI *PFN_SetAppCompatStringPointer)(SIZE_T, const char*);
+static SRWLOCK g_AppCompatLock = SRWLOCK_INIT;
 static SIZE_T g_PendingAppCompatLen = 0;
 static const char* g_PendingAppCompatPtr = nullptr;
-static volatile LONG g_HasPendingAppCompat = 0;
+static bool g_HasPendingAppCompat = false;
+
+static bool IsReadableCommittedSpan(const void* ptr, SIZE_T len) {
+    if (!ptr) return false;
+    const uintptr_t start = (uintptr_t)ptr;
+    const uintptr_t end = (len > 1) ? (start + len - 1) : start;
+    if (end < start) return false;
+    uintptr_t cur = start;
+    while (cur <= end) {
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (VirtualQuery((LPCVOID)cur, &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+        if (mbi.State != MEM_COMMIT) return false;
+        if ((mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
+        uintptr_t regionEnd = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        if (regionEnd <= cur) return false;
+        cur = regionEnd;
+    }
+    return true;
+}
 
 static BOOL CALLBACK InitRealDxgiProcsCallback(PINIT_ONCE, PVOID, PVOID*) {
     wchar_t dxgiPath[MAX_PATH];
@@ -5065,11 +5388,28 @@ static BOOL CALLBACK InitRealDxgiProcsCallback(PINIT_ONCE, PVOID, PVOID*) {
         }
         g_RealDxgi = LoadLibraryW(dxgiPath);
         if (g_RealDxgi) {
+            AcquireSRWLockExclusive(&g_AppCompatLock);
             for (int i = 0; i < 19; ++i) {
-                g_RealDxgiProcs[i] = GetProcAddress(g_RealDxgi, kDxgiExportNames[i]);
+                InterlockedExchangePointer((PVOID volatile*)&g_RealDxgiProcs[i], (PVOID)GetProcAddress(g_RealDxgi, kDxgiExportNames[i]));
             }
-            if (InterlockedExchange(&g_HasPendingAppCompat, 0) != 0 && g_RealDxgiProcs[7]) {
-                ((PFN_SetAppCompatStringPointer)g_RealDxgiProcs[7])(g_PendingAppCompatLen, g_PendingAppCompatPtr);
+            const bool replayPending = g_HasPendingAppCompat;
+            const SIZE_T replayLen = g_PendingAppCompatLen;
+            const char* replayPtr = g_PendingAppCompatPtr;
+            g_HasPendingAppCompat = false;
+            g_PendingAppCompatLen = 0;
+            g_PendingAppCompatPtr = nullptr;
+            PFN_SetAppCompatStringPointer fnCompat = (PFN_SetAppCompatStringPointer)g_RealDxgiProcs[7];
+            ReleaseSRWLockExclusive(&g_AppCompatLock);
+
+            // Note: Windows dxgi!SetAppCompatStringPointer stores the caller's persistent buffer pointer directly
+            // (mov [g_AppCompatSize], rcx; mov [g_pAppCompatStr], rdx), so never pass a temporary stack copy;
+            // verify the caller's buffer remains committed before replaying.
+            if (replayPending && fnCompat) {
+                if (replayPtr == nullptr) {
+                    fnCompat(0, nullptr);
+                } else if (IsReadableCommittedSpan(replayPtr, (replayLen > 0) ? replayLen : 1)) {
+                    fnCompat(replayLen, replayPtr);
+                }
             }
             return TRUE;
         }
@@ -5158,13 +5498,22 @@ extern "C" HRESULT WINAPI Proxy_CreateDXGIFactory2(UINT Flags, REFIID riid, void
     }
 
 extern "C" HRESULT WINAPI Proxy_SetAppCompatStringPointer(SIZE_T Size, const char* Str) {
-    PFN_SetAppCompatStringPointer fn = (PFN_SetAppCompatStringPointer)g_RealDxgiProcs[7];
+    PFN_SetAppCompatStringPointer fn = (PFN_SetAppCompatStringPointer)InterlockedCompareExchangePointer(
+        (PVOID volatile*)&g_RealDxgiProcs[7], nullptr, nullptr);
     if (fn) {
+        return fn(Size, Str);
+    }
+
+    AcquireSRWLockExclusive(&g_AppCompatLock);
+    fn = (PFN_SetAppCompatStringPointer)g_RealDxgiProcs[7];
+    if (fn) {
+        ReleaseSRWLockExclusive(&g_AppCompatLock);
         return fn(Size, Str);
     }
     g_PendingAppCompatLen = Size;
     g_PendingAppCompatPtr = Str;
-    InterlockedExchange(&g_HasPendingAppCompat, 1);
+    g_HasPendingAppCompat = true;
+    ReleaseSRWLockExclusive(&g_AppCompatLock);
     return S_OK;
 }
 

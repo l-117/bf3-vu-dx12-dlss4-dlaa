@@ -1,9 +1,48 @@
 ﻿param(
     [string]$VuDir = "",
-    [string]$Bf3GameDir = ""
+    [string]$Bf3GameDir = "",
+    [switch]$ForceReplaceDlss
 )
 
 $ErrorActionPreference = "Stop"
+
+function Get-ValidatedX64SignedDlssInfo {
+    param([string]$FilePath)
+    if ([string]::IsNullOrWhiteSpace($FilePath) -or -not (Test-Path -LiteralPath $FilePath)) {
+        return $null
+    }
+    try {
+        $fs = [System.IO.File]::OpenRead($FilePath)
+        try {
+            if ($fs.Length -lt 4096) { return $null }
+            $br = New-Object System.IO.BinaryReader($fs)
+            if ($br.ReadUInt16() -ne 0x5A4D) { return $null }
+            $fs.Position = 0x3C
+            $peOff = $br.ReadInt32()
+            if ($peOff -lt 64 -or ($peOff + 6) -ge $fs.Length) { return $null }
+            $fs.Position = $peOff
+            if ($br.ReadUInt32() -ne 0x00004550) { return $null }
+            $machine = $br.ReadUInt16()
+            if ($machine -ne 0x8664) { return $null } # Must be 64-bit PE32+ (AMD64)
+        } finally {
+            $fs.Close()
+        }
+        $sig = Get-AuthenticodeSignature -LiteralPath $FilePath
+        if (-not $sig -or $sig.Status -ne "Valid") {
+            return $null
+        }
+        $item = Get-Item -LiteralPath $FilePath
+        $rawVer = $item.VersionInfo.FileVersionRaw
+        if (-not $rawVer) { return $null }
+        return [PSCustomObject]@{
+            FullName    = $item.FullName
+            VersionRaw  = [version]$rawVer
+            VersionText = $item.VersionInfo.FileVersion
+        }
+    } catch {
+        return $null
+    }
+}
 
 # 1. Resolve source binaries (works from repo root after build.bat OR extracted release zip)
 $srcRoot = $PSScriptRoot
@@ -33,7 +72,7 @@ if ([string]::IsNullOrWhiteSpace($VuDir) -or -not (Test-Path (Join-Path $VuDir "
     throw "Could not auto-detect VeniceUnleashed folder containing vu.exe. Please pass -VuDir `"<path-to-VeniceUnleashed>`"."
 }
 
-Write-Host "[1/3] Installing dxgi.dll & bf3_dlss12_worker_x64.exe -> $VuDir" -ForegroundColor Cyan
+Write-Host "[1/3] Installing dxgi.dll & bf3_dlss12_worker_x64.exe (IPC ABI v6) -> $VuDir" -ForegroundColor Cyan
 Copy-Item (Join-Path $binDir "dxgi.dll") (Join-Path $VuDir "dxgi.dll") -Force
 Copy-Item (Join-Path $binDir "bf3_dlss12_worker_x64.exe") (Join-Path $VuDir "bf3_dlss12_worker_x64.exe") -Force
 
@@ -46,8 +85,10 @@ if (-not (Test-Path $iniDst)) {
     Write-Host "      Preserved existing bf3_ssaa.ini" -ForegroundColor Yellow
 }
 
-# 3. Locate official signed nvngx_dlss.dll from local NVIDIA Driver NGX cache (zero third-party download)
+# 3. Locate official signed 64-bit nvngx_dlss.dll from local NVIDIA Driver NGX cache (never downgrade a newer valid target DLL)
 $ngxDst = Join-Path $VuDir "nvngx_dlss.dll"
+$existingInfo = Get-ValidatedX64SignedDlssInfo -FilePath $ngxDst
+
 $ngxCandidates = @()
 $ngxSearchRoots = @(
     "C:\ProgramData\NVIDIA\NGX\models\dlss\versions",
@@ -62,19 +103,27 @@ if ($ngxCandidates.Count -eq 0 -and (Test-Path $ngxSearchRoots[1])) {
 }
 
 $bestNgx = $ngxCandidates |
-    Where-Object {
-        $sig = Get-AuthenticodeSignature $_.FullName
-        $sig -and $sig.Status -eq "Valid"
-    } |
-    Sort-Object { [version]$_.VersionInfo.FileVersionRaw } -Descending |
+    ForEach-Object { Get-ValidatedX64SignedDlssInfo -FilePath $_.FullName } |
+    Where-Object { $_ -ne $null } |
+    Sort-Object VersionRaw -Descending |
     Select-Object -First 1
 
 Write-Host "[2/3] Checking NVIDIA official signed DLSS runtime (nvngx_dlss.dll)..." -ForegroundColor Cyan
-if ($bestNgx) {
-    Copy-Item $bestNgx.FullName $ngxDst -Force
-    Write-Host ("      Extracted signed NVIDIA DLSS runtime v{0} from local driver store ({1})" -f $bestNgx.VersionInfo.FileVersion, $bestNgx.FullName) -ForegroundColor Green
-} elseif (Test-Path $ngxDst) {
-    Write-Host "      Existing nvngx_dlss.dll found in VeniceUnleashed directory." -ForegroundColor Yellow
+if ($existingInfo -and -not $ForceReplaceDlss -and (-not $bestNgx -or $existingInfo.VersionRaw -ge $bestNgx.VersionRaw)) {
+    Write-Host ("      Preserved existing signed x64 nvngx_dlss.dll v{0} (>= local driver cache)" -f $existingInfo.VersionRaw) -ForegroundColor Green
+} elseif ($bestNgx) {
+    if (Test-Path -LiteralPath $ngxDst) {
+        $bakPath = "$ngxDst.bak"
+        Copy-Item -LiteralPath $ngxDst -Destination $bakPath -Force
+        $oldLabel = if ($existingInfo) { "v$($existingInfo.VersionRaw)" } else { "unverified/invalid" }
+        Copy-Item -LiteralPath $bestNgx.FullName -Destination $ngxDst -Force
+        Write-Host ("      Updated nvngx_dlss.dll ({0} -> v{1}, backup saved to nvngx_dlss.dll.bak)" -f $oldLabel, $bestNgx.VersionRaw) -ForegroundColor Green
+    } else {
+        Copy-Item -LiteralPath $bestNgx.FullName -Destination $ngxDst -Force
+        Write-Host ("      Extracted signed x64 NVIDIA DLSS runtime v{0} from local driver store ({1})" -f $bestNgx.VersionRaw, $bestNgx.FullName) -ForegroundColor Green
+    }
+} elseif (Test-Path -LiteralPath $ngxDst) {
+    Write-Host "      [WARN] Existing nvngx_dlss.dll kept, but could not verify x64 Authenticode signature; ensure a signed 64-bit v310+ nvngx_dlss.dll is present." -ForegroundColor Yellow
 } else {
     Write-Host "      [WARN] Could not auto-locate nvngx_dlss.dll in local NVIDIA NGX cache. Copy a signed 64-bit nvngx_dlss.dll (v310+ recommended for DLSS 4 Preset K) next to vu.exe." -ForegroundColor Yellow
 }
@@ -93,4 +142,4 @@ if (-not [string]::IsNullOrWhiteSpace($Bf3GameDir) -and (Test-Path (Join-Path $B
     Write-Host "[3/3] Tip: Add 'WorldRender.FxaaEnable 0' and 'WorldRender.MotionBlurEnable 0' to your Battlefield 3 user.cfg for crispest Pre-HUD DLAA input." -ForegroundColor Cyan
 }
 
-Write-Host "`n[DONE] BF3/VU v3.1 Native DX12 DLSS 4 Transformer DLAA installed! In-game hotkeys: F7 (NVIDIA Watermark), F8 (Telemetry Bar), F10 (AA Mode), F11 (CAS Sharpness)." -ForegroundColor Green
+Write-Host "`n[DONE] BF3/VU v3.1.1 Native DX12 DLSS 4 Transformer DLAA installed! In-game hotkeys: F7 (NVIDIA Watermark), F8 (Telemetry Bar), F10 (AA Mode), F11 (CAS Sharpness)." -ForegroundColor Green

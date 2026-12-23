@@ -11,12 +11,29 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
+#include <softpub.h>
+#include <wintrust.h>
 #include "bf3_dlaa_ipc.h"
 
-#pragma comment(lib, "dxgi.lib")
-#pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "version.lib")
+
+typedef HRESULT (WINAPI *PFN_CreateDXGIFactory1)(REFIID riid, void** ppFactory);
+typedef HRESULT (WINAPI *PFN_D3D12CreateDevice)(IUnknown* pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void** ppDevice);
+typedef LONG    (WINAPI *PFN_WinVerifyTrust)(HWND hwnd, GUID* pgActionID, LPVOID pWVTData);
+
+static HMODULE LoadSystem32Module(const wchar_t* dllName) {
+    HMODULE h = LoadLibraryExW(dllName, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (h) return h;
+    wchar_t sysDir[MAX_PATH] = { 0 };
+    UINT len = GetSystemDirectoryW(sysDir, MAX_PATH);
+    if (len > 0 && len < MAX_PATH - 32) {
+        wchar_t fullPath[MAX_PATH] = { 0 };
+        _snwprintf_s(fullPath, _TRUNCATE, L"%s\\%s", sysDir, dllName);
+        h = LoadLibraryExW(fullPath, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    }
+    return h;
+}
 
 typedef uint32_t NVSDK_NGX_Result;
 #define NVSDK_NGX_SUCCEED(v) (((v) & 0xFFF00000u) != 0xBAD00000u)
@@ -194,14 +211,114 @@ struct NvmlTelemetryContext {
     Bf3DlaaShm*                       shm          = nullptr;
     DXGI_ADAPTER_DESC1                savedAdDesc  = {};
     HANDLE                            hStopEvt     = nullptr;
+    HANDLE                            hWakeEvt     = nullptr;
     HANDLE                            hThread      = nullptr;
+    SRWLOCK                           ctrlLock     = SRWLOCK_INIT;
     bool                              configured   = false;
-    bool                              started      = false;
+    bool                              permDisabled = false;
+    bool                              waitReenable = false;
     bool                              nvmlInited   = false;
+    int                               prevEnabled  = 0;
+
+    void ClearPublishedMetrics() {
+        if (!shm) return;
+        InterlockedExchange((volatile LONG*)&shm->nvTelemetryValid, 0);
+        InterlockedExchange((volatile LONG*)&shm->nvGpuUtilPct, 0);
+        InterlockedExchange((volatile LONG*)&shm->nvGpuPowerW, 0);
+        InterlockedExchange((volatile LONG*)&shm->nvGpuTempC, 0);
+        InterlockedExchange((volatile LONG*)&shm->nvGpuClockMHz, 0);
+    }
+
+    bool InitNvmlOnWorkerThread() {
+        if (nvmlDev) return true;
+        if (permDisabled || waitReenable) return false;
+
+        const DXGI_ADAPTER_DESC1& adDesc = savedAdDesc;
+        if (!hNvml) {
+            hNvml = LoadSystem32Module(L"nvml.dll");
+            if (!hNvml) {
+                permDisabled = true;
+                WorkerLog("[WARN] System32\\nvml.dll unavailable; GPU power/temp telemetry disabled");
+                return false;
+            }
+        }
+
+        fnInit     = (PFN_nvmlInit_v2)GetProcAddress(hNvml, "nvmlInit_v2");
+        fnShutdown = (PFN_nvmlShutdown)GetProcAddress(hNvml, "nvmlShutdown");
+        fnGetCount = (PFN_nvmlDeviceGetCount_v2)GetProcAddress(hNvml, "nvmlDeviceGetCount_v2");
+        fnGetByIdx = (PFN_nvmlDeviceGetHandleByIndex_v2)GetProcAddress(hNvml, "nvmlDeviceGetHandleByIndex_v2");
+        fnGetPci   = (PFN_nvmlDeviceGetPciInfo_v3)GetProcAddress(hNvml, "nvmlDeviceGetPciInfo_v3");
+        if (!fnGetPci) fnGetPci = (PFN_nvmlDeviceGetPciInfo_v3)GetProcAddress(hNvml, "nvmlDeviceGetPciInfo_v2");
+        fnGetUtil  = (PFN_nvmlDeviceGetUtilizationRates)GetProcAddress(hNvml, "nvmlDeviceGetUtilizationRates");
+        fnGetTemp  = (PFN_nvmlDeviceGetTemperature)GetProcAddress(hNvml, "nvmlDeviceGetTemperature");
+        fnGetPower = (PFN_nvmlDeviceGetPowerUsage)GetProcAddress(hNvml, "nvmlDeviceGetPowerUsage");
+        fnGetClock = (PFN_nvmlDeviceGetClockInfo)GetProcAddress(hNvml, "nvmlDeviceGetClockInfo");
+
+        if (!fnInit || !fnShutdown || !fnGetCount || !fnGetByIdx || !fnGetPci) {
+            permDisabled = true;
+            return false;
+        }
+        if (!nvmlInited) {
+            if (fnInit() != 0) {
+                waitReenable = true;
+                return false;
+            }
+            nvmlInited = true;
+        }
+
+        unsigned int devCount = 0;
+        if (fnGetCount(&devCount) != 0 || devCount == 0) {
+            waitReenable = true;
+            return false;
+        }
+
+        const unsigned int wantPciId = ((unsigned int)adDesc.DeviceId << 16) | ((unsigned int)adDesc.VendorId & 0xFFFFu);
+        void* exactSubsysCand = nullptr;
+        unsigned int exactSubsysCount = 0;
+        void* devOnlyCand = nullptr;
+        unsigned int devOnlyCount = 0;
+
+        for (unsigned int i = 0; i < devCount; ++i) {
+            void* cand = nullptr;
+            if (fnGetByIdx(i, &cand) != 0 || !cand) continue;
+            NvmlPciInfo pci = {};
+            if (fnGetPci(cand, &pci) == 0 && pci.pciDeviceId == wantPciId) {
+                devOnlyCand = cand;
+                ++devOnlyCount;
+                if (pci.pciSubSystemId == adDesc.SubSysId) {
+                    exactSubsysCand = cand;
+                    ++exactSubsysCount;
+                }
+            }
+        }
+
+        if (exactSubsysCount == 1) {
+            nvmlDev = exactSubsysCand;
+        } else if (exactSubsysCount == 0 && devOnlyCount == 1) {
+            nvmlDev = devOnlyCand;
+        } else {
+            permDisabled = true;
+            ClearPublishedMetrics();
+            WorkerLog("[WARN] NVML device mapping ambiguous or unmatched (targetPci=0x%08X, subsys=0x%08X, exact=%u, devMatches=%u); omitting GPU telemetry",
+                      wantPciId, adDesc.SubSysId, exactSubsysCount, devOnlyCount);
+            return false;
+        }
+
+        WorkerLog("[OK] Linked genuine NVIDIA NVML hardware telemetry (targetPci=0x%08X, subsys=0x%08X)",
+                  wantPciId, adDesc.SubSysId);
+        return true;
+    }
 
     void SampleOnce() {
-        if (!nvmlDev || !shm) return;
-        if (InterlockedCompareExchange((volatile LONG*)&shm->nvTelemetryEnable, 0, 0) == 0) return;
+        if (!shm) return;
+        if (InterlockedCompareExchange((volatile LONG*)&shm->nvTelemetryEnable, 0, 0) == 0) {
+            ClearPublishedMetrics();
+            return;
+        }
+        if (!nvmlDev && !InitNvmlOnWorkerThread()) {
+            ClearPublishedMetrics();
+            return;
+        }
         NvmlUtilization u = {};
         unsigned int tempC = 0, powerMw = 0, clockMhz = 0;
         bool okUtil = (fnGetUtil && fnGetUtil(nvmlDev, &u) == 0);
@@ -218,9 +335,20 @@ struct NvmlTelemetryContext {
     static DWORD WINAPI ThreadProc(LPVOID param) {
         NvmlTelemetryContext* ctx = (NvmlTelemetryContext*)param;
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        ctx->SampleOnce();
-        while (WaitForSingleObject(ctx->hStopEvt, 1500) == WAIT_TIMEOUT) {
-            ctx->SampleOnce();
+        HANDLE waits[2] = { ctx->hStopEvt, ctx->hWakeEvt };
+        while (true) {
+            if (WaitForSingleObject(ctx->hStopEvt, 0) == WAIT_OBJECT_0) break;
+            bool enabled = ctx->shm &&
+                           InterlockedCompareExchange((volatile LONG*)&ctx->shm->nvTelemetryEnable, 0, 0) != 0;
+            if (enabled) {
+                ctx->SampleOnce();
+                DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 1000);
+                if (wr == WAIT_OBJECT_0) break;
+            } else {
+                ctx->ClearPublishedMetrics();
+                DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                if (wr == WAIT_OBJECT_0) break;
+            }
         }
         return 0;
     }
@@ -229,63 +357,46 @@ struct NvmlTelemetryContext {
         savedAdDesc = adDesc;
         shm = targetShm;
         configured = (adDesc.VendorId == 0x10DE && targetShm != nullptr);
-        if (configured && InterlockedCompareExchange((volatile LONG*)&targetShm->nvTelemetryEnable, 0, 0) != 0) {
-            EnsureStarted();
+        if (!configured) return;
+        hStopEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        hWakeEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        int en = (InterlockedCompareExchange((volatile LONG*)&targetShm->nvTelemetryEnable, 0, 0) != 0) ? 1 : 0;
+        prevEnabled = en;
+        if (en != 0) {
+            EnsureThreadSpawnedAsync();
         }
     }
 
-    void EnsureStarted() {
-        if (started || !configured || !shm) return;
-        started = true;
-        const DXGI_ADAPTER_DESC1& adDesc = savedAdDesc;
-        hNvml = LoadLibraryW(L"nvml.dll");
-        if (!hNvml) return;
-
-        fnInit     = (PFN_nvmlInit_v2)GetProcAddress(hNvml, "nvmlInit_v2");
-        fnShutdown = (PFN_nvmlShutdown)GetProcAddress(hNvml, "nvmlShutdown");
-        fnGetCount = (PFN_nvmlDeviceGetCount_v2)GetProcAddress(hNvml, "nvmlDeviceGetCount_v2");
-        fnGetByIdx = (PFN_nvmlDeviceGetHandleByIndex_v2)GetProcAddress(hNvml, "nvmlDeviceGetHandleByIndex_v2");
-        fnGetPci   = (PFN_nvmlDeviceGetPciInfo_v3)GetProcAddress(hNvml, "nvmlDeviceGetPciInfo_v3");
-        if (!fnGetPci) fnGetPci = (PFN_nvmlDeviceGetPciInfo_v3)GetProcAddress(hNvml, "nvmlDeviceGetPciInfo_v2");
-        fnGetUtil  = (PFN_nvmlDeviceGetUtilizationRates)GetProcAddress(hNvml, "nvmlDeviceGetUtilizationRates");
-        fnGetTemp  = (PFN_nvmlDeviceGetTemperature)GetProcAddress(hNvml, "nvmlDeviceGetTemperature");
-        fnGetPower = (PFN_nvmlDeviceGetPowerUsage)GetProcAddress(hNvml, "nvmlDeviceGetPowerUsage");
-        fnGetClock = (PFN_nvmlDeviceGetClockInfo)GetProcAddress(hNvml, "nvmlDeviceGetClockInfo");
-
-        if (!fnInit || !fnShutdown || !fnGetCount || !fnGetByIdx || fnInit() != 0) {
-            return;
+    void EnsureThreadSpawnedAsync() {
+        if (!configured || permDisabled || !shm || !hStopEvt || !hWakeEvt) return;
+        AcquireSRWLockExclusive(&ctrlLock);
+        if (!hThread) {
+            hThread = CreateThread(nullptr, 0, &NvmlTelemetryContext::ThreadProc, this, 0, nullptr);
         }
-        nvmlInited = true;
-
-        unsigned int devCount = 0;
-        if (fnGetCount(&devCount) != 0 || devCount == 0) return;
-
-        const unsigned int wantPciId = ((unsigned int)adDesc.DeviceId << 16) | ((unsigned int)adDesc.VendorId & 0xFFFFu);
-        void* fallbackDev = nullptr;
-        for (unsigned int i = 0; i < devCount; ++i) {
-            void* cand = nullptr;
-            if (fnGetByIdx(i, &cand) != 0 || !cand) continue;
-            if (!fallbackDev) fallbackDev = cand;
-            if (fnGetPci) {
-                NvmlPciInfo pci = {};
-                if (fnGetPci(cand, &pci) == 0 && pci.pciDeviceId == wantPciId) {
-                    nvmlDev = cand;
-                    if (pci.pciSubSystemId == adDesc.SubSysId) break;
-                }
-            }
+        if (hThread) {
+            SetEvent(hWakeEvt);
         }
-        if (!nvmlDev) nvmlDev = fallbackDev;
-        if (!nvmlDev) return;
+        ReleaseSRWLockExclusive(&ctrlLock);
+    }
 
-        hStopEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!hStopEvt) return;
-        hThread = CreateThread(nullptr, 0, &NvmlTelemetryContext::ThreadProc, this, 0, nullptr);
-        WorkerLog("[OK] Linked genuine NVIDIA NVML hardware telemetry (targetPci=0x%08X, subsys=0x%08X)",
-                  wantPciId, adDesc.SubSysId);
+    void SyncEnableEdge(bool enabledNow) {
+        if (!shm) return;
+        int cur = enabledNow ? 1 : 0;
+        if (cur == prevEnabled) return;
+        prevEnabled = cur;
+        if (cur != 0) {
+            waitReenable = false;
+            EnsureThreadSpawnedAsync();
+        } else {
+            waitReenable = false;
+            ClearPublishedMetrics();
+            if (hWakeEvt) SetEvent(hWakeEvt);
+        }
     }
 
     bool Stop() {
         if (hStopEvt) SetEvent(hStopEvt);
+        if (hWakeEvt) SetEvent(hWakeEvt);
         if (hThread) {
             DWORD wr = WaitForSingleObject(hThread, 1200);
             if (wr != WAIT_OBJECT_0) {
@@ -294,6 +405,10 @@ struct NvmlTelemetryContext {
             }
             CloseHandle(hThread);
             hThread = nullptr;
+        }
+        if (hWakeEvt) {
+            CloseHandle(hWakeEvt);
+            hWakeEvt = nullptr;
         }
         if (hStopEvt) {
             CloseHandle(hStopEvt);
@@ -315,6 +430,34 @@ struct NvmlTelemetryContext {
 
 static NvmlTelemetryContext g_NvmlCtx;
 
+static bool VerifyFileAuthenticodeCacheOnly(const wchar_t* filePath, LONG* outStatus) {
+    if (outStatus) *outStatus = ERROR_MOD_NOT_FOUND;
+    HMODULE hWinTrust = LoadSystem32Module(L"wintrust.dll");
+    if (!hWinTrust) return false;
+    PFN_WinVerifyTrust fnVerify = (PFN_WinVerifyTrust)GetProcAddress(hWinTrust, "WinVerifyTrust");
+    if (!fnVerify) return false;
+
+    WINTRUST_FILE_INFO fi = {};
+    fi.cbStruct = sizeof(fi);
+    fi.pcwszFilePath = filePath;
+
+    WINTRUST_DATA wd = {};
+    wd.cbStruct = sizeof(wd);
+    wd.dwUIChoice = WTD_UI_NONE;
+    wd.fdwRevocationChecks = WTD_REVOKE_NONE;
+    wd.dwUnionChoice = WTD_CHOICE_FILE;
+    wd.pFile = &fi;
+    wd.dwStateAction = WTD_STATEACTION_VERIFY;
+    wd.dwProvFlags = WTD_REVOCATION_CHECK_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL;
+
+    GUID actionId = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    LONG status = fnVerify(NULL, &actionId, &wd);
+    wd.dwStateAction = WTD_STATEACTION_CLOSE;
+    fnVerify(NULL, &actionId, &wd);
+    if (outStatus) *outStatus = status;
+    return status == ERROR_SUCCESS;
+}
+
 static void PopulateOfficialDlssDllVersion(Bf3DlaaShm* shm) {
     if (!shm) return;
     wchar_t dlssPath[MAX_PATH] = { 0 };
@@ -331,8 +474,14 @@ static void PopulateOfficialDlssDllVersion(Bf3DlaaShm* shm) {
             shm->dlssVerMajor = HIWORD(ffi->dwFileVersionMS);
             shm->dlssVerMinor = LOWORD(ffi->dwFileVersionMS);
             shm->dlssVerBuild = HIWORD(ffi->dwFileVersionLS);
-            WorkerLog("[OK] Verified signed NVIDIA nvngx_dlss.dll v%u.%u.%u.%u",
-                      shm->dlssVerMajor, shm->dlssVerMinor, shm->dlssVerBuild, (unsigned)LOWORD(ffi->dwFileVersionLS));
+            LONG trustStatus = 0;
+            if (VerifyFileAuthenticodeCacheOnly(dlssPath, &trustStatus)) {
+                WorkerLog("[OK] Verified Authenticode-signed NVIDIA nvngx_dlss.dll v%u.%u.%u.%u",
+                          shm->dlssVerMajor, shm->dlssVerMinor, shm->dlssVerBuild, (unsigned)LOWORD(ffi->dwFileVersionLS));
+            } else {
+                WorkerLog("[WARN] Detected nvngx_dlss.dll v%u.%u.%u.%u (Authenticode check status=0x%08lX)",
+                          shm->dlssVerMajor, shm->dlssVerMinor, shm->dlssVerBuild, (unsigned long)trustStatus);
+            }
         }
     }
     HeapFree(GetProcessHeap(), 0, verBuf);
@@ -403,19 +552,39 @@ struct WorkerSession {
         return WaitLocalFence(localVal, timeoutMs, hParent);
     }
 
-    void SignalFenceOutOrdered(uint64_t targetVal, HANDLE hParent) {
+    bool SignalFenceOutOrdered(uint64_t targetVal, HANDLE hParent) {
         if (queue && fenceOut && SUCCEEDED(queue->Signal(fenceOut, targetVal))) {
-            return;
+            return true;
         }
-        WaitGpuIdle(hParent, 5000);
+        const bool idleOk = WaitGpuIdle(hParent, 5000);
+        const bool devRemoved = !dev || FAILED(dev->GetDeviceRemovedReason());
+        if (!idleOk && !devRemoved) {
+            WorkerLog("[ERR] GPU drain timed out in SignalFenceOutOrdered(target=%llu); refusing unsafe CPU fence signal",
+                      (unsigned long long)targetVal);
+            return false;
+        }
         if (fenceOut && fenceOut->GetCompletedValue() < targetVal) {
             fenceOut->Signal(targetVal);
         }
+        return idleOk;
     }
 
-    void ReleaseBoundResources(HANDLE hParent, bool unblockOldFenceOut) {
-        WaitGpuIdle(hParent, 5000);
-        if (unblockOldFenceOut && fenceOut) {
+    bool ReleaseBoundResources(HANDLE hParent, bool unblockOldFenceOut) {
+        const bool hasBoundGpuObjects = (dlssHandle != nullptr) || (texColor != nullptr) ||
+                                        (texDepth != nullptr) || (texMVecs != nullptr) ||
+                                        (texOutShared != nullptr) || (texOutUav != nullptr);
+        if (hasBoundGpuObjects) {
+            const bool idleOk = WaitGpuIdle(hParent, 5000);
+            const bool devRemoved = !dev || FAILED(dev->GetDeviceRemovedReason());
+            if (!idleOk && !devRemoved) {
+                WorkerLog("[ERR] WaitGpuIdle timed out while GPU resources remain in-flight; aborting unsafe release");
+                g_CrashFenceOut = nullptr;
+                return false;
+            }
+            if (unblockOldFenceOut && fenceOut && (idleOk || devRemoved)) {
+                fenceOut->Signal(UINT64_MAX / 2ULL);
+            }
+        } else if (unblockOldFenceOut && fenceOut) {
             fenceOut->Signal(UINT64_MAX / 2ULL);
         }
         g_CrashFenceOut = nullptr;
@@ -439,10 +608,13 @@ struct WorkerSession {
         boundH = 0;
         boundFlags = 0;
         tsPendingFenceVal = 0;
+        return true;
     }
 
     bool BindAndCreateDlss(HANDLE hParent, Bf3DlaaShm* shm) {
-        ReleaseBoundResources(hParent, true);
+        if (!ReleaseBoundResources(hParent, true)) {
+            return false;
+        }
 
         const uint32_t w = shm->width;
         const uint32_t h = shm->height;
@@ -643,8 +815,26 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
 
+    HMODULE hSysDxgi = LoadSystem32Module(L"dxgi.dll");
+    HMODULE hSysD3d12 = LoadSystem32Module(L"d3d12.dll");
+    PFN_CreateDXGIFactory1 fnCreateFactory1 = hSysDxgi
+        ? (PFN_CreateDXGIFactory1)GetProcAddress(hSysDxgi, "CreateDXGIFactory1")
+        : nullptr;
+    PFN_D3D12CreateDevice fnD3D12CreateDevice = hSysD3d12
+        ? (PFN_D3D12CreateDevice)GetProcAddress(hSysD3d12, "D3D12CreateDevice")
+        : nullptr;
+    if (!fnCreateFactory1 || !fnD3D12CreateDevice) {
+        WorkerLog("[ERR] Failed to resolve System32 dxgi.dll!CreateDXGIFactory1 or d3d12.dll!D3D12CreateDevice");
+        InterlockedExchange((volatile LONG*)&shm->workerState, BF3_DLAA_STATE_ERROR);
+        CloseHandle(hParent);
+        UnmapViewOfFile(shm);
+        CloseHandle(hWakeEvt);
+        CloseHandle(hMap);
+        return 1;
+    }
+
     IDXGIFactory4* fac = nullptr;
-    CreateDXGIFactory1(IID_PPV_ARGS(&fac));
+    fnCreateFactory1(IID_PPV_ARGS(&fac));
     LUID adapterLuid = { shm->adapterLuidLow, shm->adapterLuidHigh };
     IDXGIAdapter1* ad = nullptr;
     if (!fac || FAILED(fac->EnumAdapterByLuid(adapterLuid, IID_PPV_ARGS(&ad))) || !ad) {
@@ -667,7 +857,7 @@ int wmain(int argc, wchar_t** argv) {
 
     g_NvmlCtx.Configure(adDesc, shm);
 
-    HRESULT hrDev = D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&ws.dev));
+    HRESULT hrDev = fnD3D12CreateDevice(ad, D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&ws.dev));
     SafeRelease(ad);
     SafeRelease(fac);
     if (FAILED(hrDev) || !ws.dev) {
@@ -836,6 +1026,9 @@ int wmain(int argc, wchar_t** argv) {
             break;
         }
 
+        const bool telemetryEnabled = InterlockedCompareExchange((volatile LONG*)&shm->nvTelemetryEnable, 0, 0) != 0;
+        g_NvmlCtx.SyncEnableEdge(telemetryEnabled);
+
         if (FAILED(ws.dev->GetDeviceRemovedReason())) {
             WorkerLog("[ERR] D3D12 device removed (reason=0x%08X); marking worker ERROR",
                       (unsigned)ws.dev->GetDeviceRemovedReason());
@@ -857,6 +1050,11 @@ int wmain(int argc, wchar_t** argv) {
             InterlockedExchange((volatile LONG*)&shm->workerState, ok ? BF3_DLAA_STATE_READY : BF3_DLAA_STATE_ERROR);
             MemoryBarrier();
             InterlockedExchange64((volatile LONG64*)&shm->commandAck, (LONG64)cmdSeq);
+            if (!ok) {
+                WorkerLog("[ERR] REBIND seq=%llu failed; terminating worker session for clean host recovery",
+                          (unsigned long long)cmdSeq);
+                break;
+            }
             continue;
         }
 
@@ -891,17 +1089,13 @@ int wmain(int argc, wchar_t** argv) {
 
         InterlockedExchange64((volatile LONG64*)&shm->claimedFrame, (LONG64)tgt);
         if ((uint64_t)InterlockedCompareExchange64((volatile LONG64*)&shm->commandSeq, 0, 0) > lastCmdSeq ||
-            (uint64_t)InterlockedCompareExchange64((volatile LONG64*)&shm->targetFrame, 0, 0) < tgt) {
+            (uint64_t)InterlockedCompareExchange64((volatile LONG64*)&shm->targetFrame, 0, 0) != tgt) {
             InterlockedExchange64((volatile LONG64*)&shm->claimedFrame, (LONG64)lastFrame);
             continue;
         }
         const Bf3DlaaFrameParams fp = shm->frames[tgt & 3u];
 
-        const bool telemetryEnabled = InterlockedCompareExchange((volatile LONG*)&shm->nvTelemetryEnable, 0, 0) != 0;
-        if (telemetryEnabled && !g_NvmlCtx.started) {
-            g_NvmlCtx.EnsureStarted();
-        }
-        if (ws.tsPendingFenceVal > 0 && ws.tsReadback && ws.gpuFreq > 0 &&
+        if (telemetryEnabled && ws.tsPendingFenceVal > 0 && ws.tsReadback && ws.gpuFreq > 0 &&
             ws.localFence->GetCompletedValue() >= ws.tsPendingFenceVal) {
             uint64_t* ts = nullptr;
             if (SUCCEEDED(ws.tsReadback->Map(0, nullptr, (void**)&ts)) && ts) {
@@ -914,6 +1108,8 @@ int wmain(int argc, wchar_t** argv) {
                 ws.tsReadback->Unmap(0, nullptr);
             }
             ws.tsPendingFenceVal = 0;
+        } else if (!telemetryEnabled) {
+            ws.tsPendingFenceVal = 0;
         }
         bool profileThisFrame = telemetryEnabled && (ws.tsPendingFenceVal == 0) && ((tgt % 16ULL) == 1ULL) &&
                                 ws.tsHeap && ws.tsReadback && ws.gpuFreq > 0;
@@ -921,9 +1117,14 @@ int wmain(int argc, wchar_t** argv) {
         if (FAILED(ws.queue->Wait(ws.fenceIn, tgt)) ||
             FAILED(ws.allocs[slot]->Reset()) ||
             FAILED(ws.cmd->Reset(ws.allocs[slot], nullptr))) {
-            ws.SignalFenceOutOrdered(tgt, hParent);
+            bool drainOk = ws.SignalFenceOutOrdered(tgt, hParent);
             lastFrame = tgt;
             InterlockedExchange64((volatile LONG64*)&shm->failedFrame, (LONG64)tgt);
+            if (!drainOk) {
+                InterlockedExchange((volatile LONG*)&shm->workerState, BF3_DLAA_STATE_ERROR);
+                InterlockedExchange64((volatile LONG64*)&shm->submittedFrame, (LONG64)tgt);
+                break;
+            }
             InterlockedExchange64((volatile LONG64*)&shm->submittedFrame, (LONG64)tgt);
             continue;
         }
@@ -1000,9 +1201,14 @@ int wmain(int argc, wchar_t** argv) {
         if (!NVSDK_NGX_SUCCEED(rEval) || FAILED(hrClose) || FAILED(ws.dev->GetDeviceRemovedReason())) {
             WorkerLog("[WARN] EvaluateFeature/Close failed (ngx=0x%08X hr=0x%08X); signaling fenceOut fallback",
                       rEval, (unsigned)hrClose);
-            ws.SignalFenceOutOrdered(tgt, hParent);
+            bool drainOk = ws.SignalFenceOutOrdered(tgt, hParent);
             lastFrame = tgt;
             InterlockedExchange64((volatile LONG64*)&shm->failedFrame, (LONG64)tgt);
+            if (!drainOk) {
+                InterlockedExchange((volatile LONG*)&shm->workerState, BF3_DLAA_STATE_ERROR);
+                InterlockedExchange64((volatile LONG64*)&shm->submittedFrame, (LONG64)tgt);
+                break;
+            }
             InterlockedExchange64((volatile LONG64*)&shm->submittedFrame, (LONG64)tgt);
             continue;
         }
@@ -1011,8 +1217,14 @@ int wmain(int argc, wchar_t** argv) {
         ws.queue->ExecuteCommandLists(1, execLists);
 
         if (FAILED(ws.queue->Signal(ws.fenceOut, tgt))) {
-            ws.SignalFenceOutOrdered(tgt, hParent);
+            bool drainOk = ws.SignalFenceOutOrdered(tgt, hParent);
             InterlockedExchange64((volatile LONG64*)&shm->failedFrame, (LONG64)tgt);
+            if (!drainOk) {
+                lastFrame = tgt;
+                InterlockedExchange((volatile LONG*)&shm->workerState, BF3_DLAA_STATE_ERROR);
+                InterlockedExchange64((volatile LONG64*)&shm->submittedFrame, (LONG64)tgt);
+                break;
+            }
         }
         ++ws.localVal;
         ws.queue->Signal(ws.localFence, ws.localVal);
@@ -1026,21 +1238,23 @@ int wmain(int argc, wchar_t** argv) {
         InterlockedExchange64((volatile LONG64*)&shm->submittedFrame, (LONG64)tgt);
     }
 
-    ws.ReleaseBoundResources(hParent, true);
+    bool cleanRelease = ws.ReleaseBoundResources(hParent, true);
     g_CrashFenceOut = nullptr;
     g_CrashShm = nullptr;
     bool nvmlStopped = g_NvmlCtx.Stop();
-    if (ws.params && ws.fnDestroyP) ws.fnDestroyP(ws.params);
-    if (ws.caps && ws.fnDestroyP) ws.fnDestroyP(ws.caps);
-    if (ws.dev && ws.fnShutdown) ws.fnShutdown(ws.dev);
-    SafeRelease(ws.tsReadback);
-    SafeRelease(ws.tsHeap);
-    if (ws.localEvt) CloseHandle(ws.localEvt);
-    SafeRelease(ws.localFence);
-    SafeRelease(ws.cmd);
-    for (uint32_t i = 0; i < kNumCmdAllocators; ++i) SafeRelease(ws.allocs[i]);
-    SafeRelease(ws.queue);
-    SafeRelease(ws.dev);
+    if (cleanRelease) {
+        if (ws.params && ws.fnDestroyP) ws.fnDestroyP(ws.params);
+        if (ws.caps && ws.fnDestroyP) ws.fnDestroyP(ws.caps);
+        if (ws.dev && ws.fnShutdown) ws.fnShutdown(ws.dev);
+        SafeRelease(ws.tsReadback);
+        SafeRelease(ws.tsHeap);
+        if (ws.localEvt) CloseHandle(ws.localEvt);
+        SafeRelease(ws.localFence);
+        SafeRelease(ws.cmd);
+        for (uint32_t i = 0; i < kNumCmdAllocators; ++i) SafeRelease(ws.allocs[i]);
+        SafeRelease(ws.queue);
+        SafeRelease(ws.dev);
+    }
     if (nvmlStopped) UnmapViewOfFile(shm);
     CloseHandle(hWakeEvt);
     CloseHandle(hMap);

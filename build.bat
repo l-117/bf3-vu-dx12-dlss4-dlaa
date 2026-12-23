@@ -40,7 +40,7 @@ echo [INFO] Using MSVC toolchain: "%VCVARS_DIR%"
 if not exist "dist" mkdir "dist"
 
 echo [1/3] Building 64-bit Native DirectX 12 NGX DLAA Worker (dist\bf3_dlss12_worker_x64.exe)...
-cmd /c ""%VCVARS_DIR%\vcvars64.bat" >nul && cl.exe /nologo /utf-8 /O2 /MT /EHsc /W3 /GS- /DWIN32_LEAN_AND_MEAN /DNOMINMAX src\bf3_dlss12_worker_x64.cpp /Fedist\bf3_dlss12_worker_x64.exe /link /SUBSYSTEM:WINDOWS /ENTRY:wmainCRTStartup dxgi.lib d3d12.lib advapi32.lib version.lib /INCREMENTAL:NO /OPT:REF /OPT:ICF"
+cmd /c ""%VCVARS_DIR%\vcvars64.bat" >nul && cl.exe /nologo /utf-8 /O2 /MT /EHsc /W3 /GS- /DWIN32_LEAN_AND_MEAN /DNOMINMAX src\bf3_dlss12_worker_x64.cpp /Fedist\bf3_dlss12_worker_x64.exe /link /SUBSYSTEM:WINDOWS /ENTRY:wmainCRTStartup advapi32.lib version.lib /INCREMENTAL:NO /OPT:REF /OPT:ICF"
 if errorlevel 1 exit /b 1
 del /q *.obj dist\*.exp dist\*.lib 2>nul
 

@@ -3,10 +3,10 @@
 #include <stddef.h>
 
 // ============================================================================
-// Cross-Bitness (32-bit x86 Game <-> 64-bit x64 Native DX12 NGX Worker) IPC ABI v5
+// Cross-Bitness (32-bit x86 Game <-> 64-bit x64 Native DX12 NGX Worker) IPC ABI v6
 // ============================================================================
 #define BF3_DLAA_IPC_MAGIC   0x42463334u
-#define BF3_DLAA_IPC_VERSION 5u
+#define BF3_DLAA_IPC_VERSION 6u
 
 enum Bf3DlaaWorkerCmd : int32_t {
     BF3_DLAA_CMD_NONE     = 0,
@@ -92,3 +92,4 @@ static_assert((offsetof(Bf3DlaaShm, targetFrame)    % 8) == 0, "targetFrame must
 static_assert((offsetof(Bf3DlaaShm, claimedFrame)   % 8) == 0, "claimedFrame must be 8-byte aligned");
 static_assert((offsetof(Bf3DlaaShm, submittedFrame) % 8) == 0, "submittedFrame must be 8-byte aligned");
 static_assert((offsetof(Bf3DlaaShm, failedFrame)    % 8) == 0, "failedFrame must be 8-byte aligned");
+static_assert(offsetof(Bf3DlaaShm, nvTelemetryEnable) == 252, "nvTelemetryEnable must sit at offset 252");
