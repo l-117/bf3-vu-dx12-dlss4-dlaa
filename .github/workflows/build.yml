@@ -1,0 +1,179 @@
+name: Build & Release DX12 DLSS 4 DLAA Suite
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & Verify (Windows MSVC x86 + x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile x64 DX12 Worker and x86 DXGI Bridge
+        run: cmd /c build.bat
+
+      - name: Verify PE architectures, dynamic loader imports, and x86/x64 IPC ABI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          function Get-PeMachine([string]$Path) {
+            $fs = [System.IO.File]::OpenRead((Resolve-Path $Path))
+            try {
+              $br = New-Object System.IO.BinaryReader($fs)
+              if ($br.ReadUInt16() -ne 0x5A4D) { throw "Invalid MZ header: $Path" }
+              $fs.Position = 0x3C
+              $peOff = $br.ReadInt32()
+              $fs.Position = $peOff
+              if ($br.ReadUInt32() -ne 0x00004550) { throw "Invalid PE signature: $Path" }
+              return $br.ReadUInt16()
+            } finally {
+              $fs.Close()
+            }
+          }
+
+          $dxgiMachine = Get-PeMachine 'dist\dxgi.dll'
+          $workerMachine = Get-PeMachine 'dist\bf3_dlss12_worker_x64.exe'
+          if ($dxgiMachine -ne 0x014C) { throw ("Expected x86 PE32 (0x014C) for dxgi.dll, got 0x{0:X4}" -f $dxgiMachine) }
+          if ($workerMachine -ne 0x8664) { throw ("Expected x64 PE32+ (0x8664) for worker, got 0x{0:X4}" -f $workerMachine) }
+          Write-Host '[PASS] PE bitness verified: dxgi.dll=x86 (0x014C), bf3_dlss12_worker_x64.exe=x64 (0x8664)'
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1).Trim()
+          $vcvarsDir = Join-Path $vsPath 'VC\Auxiliary\Build'
+
+          $impOut = cmd /c "`"$vcvarsDir\vcvars64.bat`" >nul && dumpbin.exe /imports dist\bf3_dlss12_worker_x64.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'dumpbin /imports failed' }
+          $impText = $impOut -join "`n"
+          if ($impText -match '(?im)^\s*(dxgi|d3d12|nvml|wintrust)\.dll\b') {
+            throw "Unexpected static system DLL import found in x64 worker:`n$impText"
+          }
+          Write-Host '[PASS] x64 worker has zero static imports on dxgi.dll / d3d12.dll / nvml.dll / wintrust.dll'
+
+          $abiSrc = @'
+          #include <stddef.h>
+          #include <stdio.h>
+          #include "src/bf3_dlaa_ipc.h"
+          static_assert(sizeof(Bf3DlaaShm) == 256, "Bf3DlaaShm must be 256 bytes");
+          static_assert(offsetof(Bf3DlaaShm, nvTelemetryEnable) == 252, "nvTelemetryEnable must be at offset 252");
+          static_assert(BF3_DLAA_IPC_VERSION == 6u, "IPC ABI version must be 6");
+          int main() {
+              printf("[PASS] ABI check (%u-bit): sizeof=%zu version=%u\n",
+                     (unsigned)(sizeof(void*) * 8), sizeof(Bf3DlaaShm), (unsigned)BF3_DLAA_IPC_VERSION);
+              return 0;
+          }
+          '@
+          Set-Content -Path 'ci_abi_check.cpp' -Value $abiSrc -Encoding UTF8
+          cmd /c "`"$vcvarsDir\vcvars64.bat`" >nul && cl.exe /nologo /EHsc ci_abi_check.cpp /Feci_abi_x64.exe && ci_abi_x64.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'x64 ABI check failed' }
+          cmd /c "`"$vcvarsDir\vcvarsamd64_x86.bat`" >nul && cl.exe /nologo /EHsc ci_abi_check.cpp /Feci_abi_x86.exe && ci_abi_x86.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'x86 ABI check failed' }
+          Remove-Item ci_abi_check.*, ci_abi_x64.*, ci_abi_x86.* -Force -ErrorAction SilentlyContinue
+
+      - name: Package release archive and SHA-256 checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $verTag = if ($env:GITHUB_REF -like 'refs/tags/*') {
+            $env:GITHUB_REF_NAME
+          } else {
+            "ci-$($env:GITHUB_SHA.Substring(0, 8))"
+          }
+
+          New-Item -ItemType Directory -Force -Path 'package\vext-optional', 'release_out' | Out-Null
+          Copy-Item 'dist\dxgi.dll', 'dist\bf3_dlss12_worker_x64.exe', 'dist\bf3_ssaa.ini', 'dist\user.cfg', 'install_to_vu.ps1', 'README.md', 'LICENSE', 'SECURITY.md' -Destination 'package\' -Force
+          Copy-Item 'vext-optional\ClientRenderEnhancer.lua' -Destination 'package\vext-optional\ClientRenderEnhancer.lua' -Force
+
+          $zipName = "bf3-vu-dx12-dlss4-dlaa-$verTag-win.zip"
+          $zipPath = Join-Path 'release_out' $zipName
+          Compress-Archive -Path 'package\*' -DestinationPath $zipPath -Force
+
+          $sumLines = @(
+            ("{0}  {1}" -f (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant(), $zipName),
+            ("{0}  dxgi.dll" -f (Get-FileHash 'dist\dxgi.dll' -Algorithm SHA256).Hash.ToLowerInvariant()),
+            ("{0}  bf3_dlss12_worker_x64.exe" -f (Get-FileHash 'dist\bf3_dlss12_worker_x64.exe' -Algorithm SHA256).Hash.ToLowerInvariant())
+          )
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllLines((Join-Path (Resolve-Path 'release_out') 'SHA256SUMS.txt'), $sumLines, $utf8NoBom)
+          Write-Host "--- SHA256SUMS.txt ($verTag) ---"
+          $sumLines | ForEach-Object { Write-Host $_ }
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bf3-vu-dx12-dlss4-dlaa-release
+          path: release_out/*
+          if-no-files-found: error
+
+  release:
+    name: Attest & Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: bf3-vu-dx12-dlss4-dlaa-release
+          path: release_out
+
+      - name: Generate GitHub Artifact Attestation (SLSA Build Provenance)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'release_out/bf3-vu-dx12-dlss4-dlaa-*.zip'
+
+      - name: Publish GitHub Release with SHA-256 checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          ZIP_FILE="release_out/bf3-vu-dx12-dlss4-dlaa-${TAG}-win.zip"
+          SUM_FILE="release_out/SHA256SUMS.txt"
+          NOTES_FILE="release_notes.md"
+
+          cat <<EOF > "${NOTES_FILE}"
+          ## ${TAG} — Native DX12 DLSS 4 Transformer (Preset K) DLAA & Pre-HUD Suite
+
+          Built automatically from public source commit \`${GITHUB_SHA}\` on a GitHub-hosted Windows runner with verifiable GitHub Artifact Attestations.
+
+          ### Build Provenance & Checksum Verification
+          \`\`\`powershell
+          gh attestation verify .\bf3-vu-dx12-dlss4-dlaa-${TAG}-win.zip --repo ${GITHUB_REPOSITORY}
+          \`\`\`
+          \`\`\`text
+          $(cat "${SUM_FILE}")
+          \`\`\`
+
+          > **Installation Note**: Extract and run \`install_to_vu.ps1\` — it atomically updates \`dxgi.dll\` + \`bf3_dlss12_worker_x64.exe\` (\`IPC ABI v6\`) and extracts an Authenticode-signed 64-bit \`nvngx_dlss.dll\` directly from your local NVIDIA driver NGX cache without redistributing proprietary NVIDIA binaries.
+
+          EOF
+
+          gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f tag_name="${TAG}" --jq .body >> "${NOTES_FILE}" || true
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ZIP_FILE}" "${SUM_FILE}" --clobber --repo "${GITHUB_REPOSITORY}"
+            gh release edit "${TAG}" --title "${TAG} — Native DX12 DLSS 4 Transformer DLAA Suite" --notes-file "${NOTES_FILE}" --repo "${GITHUB_REPOSITORY}"
+          else
+            gh release create "${TAG}" "${ZIP_FILE}" "${SUM_FILE}" \
+              --title "${TAG} — Native DX12 DLSS 4 Transformer DLAA Suite" \
+              --notes-file "${NOTES_FILE}" \
+              --repo "${GITHUB_REPOSITORY}"
+          fi

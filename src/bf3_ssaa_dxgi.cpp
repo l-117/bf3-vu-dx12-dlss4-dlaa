@@ -951,7 +951,8 @@ static bool IsDlaaWorkerReady() {
 }
 
 static void RefreshTemporalJitterFlag() {
-    bool want = g_Cfg.enabled && g_VuUiHookInstalled && g_VextCamHookInstalled &&
+    bool want = g_Cfg.enabled && g_PipelineActive &&
+                g_VuUiHookInstalled && g_VextCamHookInstalled &&
                 (g_Cfg.aaMode == 2 || g_Cfg.aaMode == 4) &&
                 (g_ConsecutiveHudless3dFrames < 2u);
     InterlockedExchange(&g_TemporalJitterFlag, want ? 1 : 0);
@@ -2336,7 +2337,7 @@ static bool RebuildOrRebindDlaaBridge() {
     bool workerAlive = IsDlaaWorkerProcessAlive();
     if (workerAlive && g_Shm) {
         uint64_t ack = (uint64_t)InterlockedCompareExchange64((volatile LONG64*)&g_Shm->commandAck, 0, 0);
-        if (ack < g_DlaaCmdSeq) {
+        if (ack < g_DlaaCmdSeq || g_Shm->workerState == BF3_DLAA_STATE_ERROR) {
             ShutdownDlaaWorker();
             workerAlive = false;
         }
@@ -3457,7 +3458,12 @@ static void ExecutePreHud3dReconstruction(bool allowTemporal) {
                 }
 
                 if (submitted) {
-                    if (!workerEvalFailed && SUCCEEDED(g_Context4->Wait(g_SharedFenceOut, frameId))) {
+                    HRESULT hrWait = g_Context4->Wait(g_SharedFenceOut, frameId);
+                    if (FAILED(hrWait)) {
+                        g_DlaaUnwaitedFrame = frameId;
+                        g_ForceDlaaReset = true;
+                        g_PendingBridgeCheck = true;
+                    } else if (!workerEvalFailed) {
                         g_ForceDlaaReset = false;
                         g_HistoryValid = false; // Invalidate TAA history while DLSS is active
 
@@ -3475,6 +3481,9 @@ static void ExecutePreHud3dReconstruction(bool allowTemporal) {
                         g_LastDlaa3dPresentFrame = g_PresentFrameCount;
                     } else {
                         g_ForceDlaaReset = true;
+                    }
+                    if (shm->workerState == BF3_DLAA_STATE_ERROR) {
+                        g_PendingBridgeCheck = true;
                     }
                 }
             }
@@ -3734,6 +3743,7 @@ static void ReleaseRenderBuffers() {
     SafeRelease(g_RealBackBufferRTV);
     ReleaseDepthCache();
     g_PipelineActive = false;
+    InterlockedExchange(&g_TemporalJitterFlag, 0);
     g_CanFastCopyPresent = false;
     g_HistoryValid = false;
     g_PrevCameraValid = false;

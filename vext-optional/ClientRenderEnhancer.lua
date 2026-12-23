@@ -104,7 +104,11 @@ function ClientRenderEnhancer:ApplyEngineRenderSettings()
 		local s_Ok, _ = pcall(function()
 			if s_Rec.instance ~= nil then
 				s_Rec.instance:MakeWritable()
-				s_Rec.instance.motionBlurEnable = self._Enabled and false or s_Rec.origEnable
+				if self._Enabled then
+					s_Rec.instance.motionBlurEnable = false
+				else
+					s_Rec.instance.motionBlurEnable = s_Rec.origEnable
+				end
 			end
 		end)
 		if not s_Ok then
@@ -151,7 +155,7 @@ function ClientRenderEnhancer:PrintStatus()
 		end
 	end)
 	print(string.format(
-		'[BF3-RenderEnhancer] Enabled=%s | FXAA=%s | MotionBlur=%s | MSAA=%sx | TransparencySSAA=%s | v3.1.1 Hotkeys: F7(NV-DLSS-Watermark) F8(Top-OSD) F10(DX12-DLAA/MV-TAA/SMAA/Bypass) F11(CAS)',
+		'[BF3-RenderEnhancer] Enabled=%s | FXAA=%s | MotionBlur=%s | MSAA=%sx | TransparencySSAA=%s | v3.1.2 Hotkeys: F7(NV-DLSS-Watermark) F8(Top-OSD) F10(DX12-DLAA/MV-TAA/SMAA/Bypass) F11(CAS)',
 		tostring(self._Enabled), s_Fxaa, s_Mb, s_Msaa, s_Tssaa
 	))
 end

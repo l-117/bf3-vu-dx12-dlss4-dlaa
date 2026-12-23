@@ -699,20 +699,29 @@ struct WorkerSession {
         }
         NVSDK_NGX_Result rCr = fnCreateF(cmd, NVSDK_NGX_Feature_SuperSampling, params, &dlssHandle);
         HRESULT hrCl = cmd->Close();
+        HRESULT hrInitSig = E_FAIL;
+        bool initGpuDone = false;
         if (SUCCEEDED(hrCl)) {
             ID3D12CommandList* initLists[] = { cmd };
             queue->ExecuteCommandLists(1, initLists);
             ++localVal;
-            queue->Signal(localFence, localVal);
-            allocFenceVals[slot] = localVal;
-            ++allocCursor;
-            WaitLocalFence(localVal, 5000, hParent);
+            hrInitSig = queue->Signal(localFence, localVal);
+            if (SUCCEEDED(hrInitSig)) {
+                allocFenceVals[slot] = localVal;
+                ++allocCursor;
+                initGpuDone = WaitLocalFence(localVal, 5000, hParent);
+            }
         }
 
-        if (FAILED(hrCl) || !NVSDK_NGX_SUCCEED(rCr) || !dlssHandle) {
-            WorkerLog("[ERR] NVSDK_NGX_D3D12_CreateFeature(DLAA %ux%u, preset=%u, flags=0x%X) failed res=0x%08X hr=0x%08X",
-                      w, h, preset, cFlags, rCr, (unsigned)hrCl);
-            ReleaseBoundResources(hParent, true);
+        if (FAILED(hrCl) || !NVSDK_NGX_SUCCEED(rCr) || !dlssHandle || FAILED(hrInitSig) || !initGpuDone) {
+            WorkerLog("[ERR] NVSDK_NGX_D3D12_CreateFeature(DLAA %ux%u, preset=%u, flags=0x%X) failed res=0x%08X hrCl=0x%08X hrSig=0x%08X gpuDone=%d",
+                      w, h, preset, cFlags, rCr, (unsigned)hrCl, (unsigned)hrInitSig, initGpuDone ? 1 : 0);
+            const bool devRemoved = !dev || FAILED(dev->GetDeviceRemovedReason());
+            if (FAILED(hrCl) || initGpuDone || devRemoved) {
+                ReleaseBoundResources(hParent, true);
+            } else {
+                g_CrashFenceOut = nullptr;
+            }
             return false;
         }
 
@@ -1206,7 +1215,6 @@ int wmain(int argc, wchar_t** argv) {
             InterlockedExchange64((volatile LONG64*)&shm->failedFrame, (LONG64)tgt);
             if (!drainOk) {
                 InterlockedExchange((volatile LONG*)&shm->workerState, BF3_DLAA_STATE_ERROR);
-                InterlockedExchange64((volatile LONG64*)&shm->submittedFrame, (LONG64)tgt);
                 break;
             }
             InterlockedExchange64((volatile LONG64*)&shm->submittedFrame, (LONG64)tgt);
@@ -1222,12 +1230,19 @@ int wmain(int argc, wchar_t** argv) {
             if (!drainOk) {
                 lastFrame = tgt;
                 InterlockedExchange((volatile LONG*)&shm->workerState, BF3_DLAA_STATE_ERROR);
-                InterlockedExchange64((volatile LONG64*)&shm->submittedFrame, (LONG64)tgt);
                 break;
             }
         }
         ++ws.localVal;
-        ws.queue->Signal(ws.localFence, ws.localVal);
+        if (FAILED(ws.queue->Signal(ws.localFence, ws.localVal))) {
+            WorkerLog("[ERR] localFence Signal(%llu) failed after frame %llu",
+                      (unsigned long long)ws.localVal, (unsigned long long)tgt);
+            lastFrame = tgt;
+            InterlockedExchange64((volatile LONG64*)&shm->failedFrame, (LONG64)tgt);
+            InterlockedExchange((volatile LONG*)&shm->workerState, BF3_DLAA_STATE_ERROR);
+            InterlockedExchange64((volatile LONG64*)&shm->submittedFrame, (LONG64)tgt);
+            break;
+        }
         ws.allocFenceVals[slot] = ws.localVal;
         ++ws.allocCursor;
         if (profileThisFrame) {

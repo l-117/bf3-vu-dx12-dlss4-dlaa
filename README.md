@@ -1,4 +1,4 @@
-# BF3 / Venice Unleashed — Native DirectX 12 DLSS 4 Transformer DLAA (`v3.1.1`)
+# BF3 / Venice Unleashed — Native DirectX 12 DLSS 4 Transformer DLAA (`v3.1.2`)
 
 > **True Engine-Level Temporal Reconstruction for a 32-Bit DirectX 11 Classic**  
 > Injects Frostbite 2 sub-pixel Halton camera jitter, FP64 inverse-reprojected camera motion vectors, and `Pre-HUD` UI separation into 32-bit *Battlefield 3* (`Venice Unleashed`), bridging zero-copy GPU VRAM textures directly into a headless 64-bit native DirectX 12 **NVIDIA DLSS 4 Transformer (`Preset K`) DLAA** companion worker (`~0.31 ms` D3D12 Tensor Core GPU execution time on RTX 5090 @ 1080p).
@@ -11,7 +11,7 @@
 
 *Battlefield 3* (`bf3.exe` / `vu.exe`) is a **32-bit (`PE32 / x86`) DirectX 11** application built on Frostbite 2, whereas NVIDIA's official NGX / **DLSS 4 (`nvngx_dlss.dll` v310+)** runtime exists exclusively for **64-bit (`PE32+ / x64`)**. Traditional workarounds (driver-level DSR/DLDSR or post-process wrappers) blur the entire HUD/minimap/crosshair, lack sub-pixel camera jitter and motion vectors, or force DWM borderless composition latency.
 
-**`bf3-vu-dx12-dlss4-dlaa` (`v3.1.1`)** solves every piece of that puzzle natively:
+**`bf3-vu-dx12-dlss4-dlaa` (`v3.1.2`)** solves every piece of that puzzle natively:
 
 1. **Zero-Copy Cross-Bitness VRAM Bridge (`x86 D3D11 <-> x64 Native D3D12`)**:
    - Shares 4 GPU-resident NT-handle textures (`R16G16B16A16_FLOAT` Pre-HUD color, `R32_FLOAT` raw center depth, `R16G16_FLOAT` motion vectors, and `R16G16B16A16_FLOAT` UAV output) plus dual shared hardware fences (`ID3D11Fence` <-> `ID3D12Fence`) and a 256-byte lock-free 4-slot IPC ring (`IPC ABI v6`).
@@ -134,7 +134,7 @@ Outputs are written to `dist\dxgi.dll` (`x86`) and `dist\bf3_dlss12_worker_x64.e
 
 ## 简体中文说明
 
-**`bf3-vu-dx12-dlss4-dlaa` (`v3.1.1`)** 是专为《战地 3》（**Venice Unleashed**）打造的原版引擎级 **64 位原生 DirectX 12 `DLSS 4 Transformer (Preset K) DLAA`** 渲染桥接套件：
+**`bf3-vu-dx12-dlss4-dlaa` (`v3.1.2`)** 是专为《战地 3》（**Venice Unleashed**）打造的原版引擎级 **64 位原生 DirectX 12 `DLSS 4 Transformer (Preset K) DLAA`** 渲染桥接套件：
 
 - **突破 32 位限制的显存零拷贝直通（`IPC ABI v6`）**：通过 `SHARED_NTHANDLE` 与双共享硬件围栏 `ID3D12Fence`，将 32 位 D3D11 游戏的 Pre-HUD 画面、中心深度与相机重投影运动矢量零拷贝直通至后台无窗口 64 位 D3D12 伴生进程（worker 显式从 `System32` 加载 `dxgi.dll` / `d3d12.dll` 杜绝同目录位数干扰；RTX 5090 `1080p` 下 DLSS Tensor Core GPU 核耗时约 **`~0.31 ms`**；启动、切分辨率、`F7` 重启与异常崩溃恢复均为异步非阻塞，过渡帧无缝回退进程内 `Pre-HUD MV-TAA`）。
 - **符合 NVIDIA LDR 规范的色彩链路 + 寒霜 2 `Pre-HUD` 无损剥离**：默认按 NVIDIA《DLSS Programming Guide §3.1.2》向 `IsHDR=0` 的 DLSS 提供 Tonemap 后的感知空间 `sRGB [0, 1]` 并在进入线性 FidelityFX CAS 前解码（可在 `bf3_ssaa.ini` 切换 `DlssLdrSrgbInput=1/0` 对比）；CPU 端以 **FP64 双精度**计算无抖动相机逆重投影矩阵（消除大图远原点单精度矩阵求逆抖动），在一切原生 Scaleform HUD、3D 标牌、VEXT UI 与 `F12` WebUI 绘制**之前**完成重建，准星与文字保持 **100% 原生像素级锐利**。（注：2011 年寒霜 2 无原生逐物体骨骼速度缓冲，MV 重建静态世界相机运动，动态目标依托 DLSS 4 Transformer 原生分辨率注意力反鬼影掩码处理。）
@@ -144,6 +144,19 @@ Outputs are written to `dist\dxgi.dll` (`x86`) and `dist\bf3_dlss12_worker_x64.e
   - **`F8`**：默认隐藏（零后台轮询开销），按键循环切换 `隐藏 -> 正上方常驻 -> 右上角常驻`（显示 `FPS`、`1% Low`、基于硬件 Timestamp + Fence 队列深度的**渲染管线延迟估计 `LAT`**、后台独立线程 `nvml.dll` 遥测及 `DLAA-K` GPU 耗时）。
   - **`F10`**：实时循环对比 `DLAA-DX12 [默认] -> 进程内 MV-TAA -> 边缘 SMAA -> 纯 CAS -> 原图直通`。
   - **`F11`**：防误触两段式锐化调节（按第 1 次仅高亮查看，2.8 秒内再按第 2 次切换 `0% / 25% / 45% / 65%`）。
+
+---
+
+## Security & Transparency
+
+This project is an open-source client-side graphics enhancement suite for *Battlefield 3* running through **Venice Unleashed**:
+
+- **Technical Architecture**: Uses a 32-bit `dxgi.dll` proxy (Direct3D 11 + Frostbite 2 camera/Pre-HUD integration) paired with a local 64-bit `bf3_dlss12_worker_x64.exe` companion process (native Direct3D 12 + NVIDIA DLSS 4) over shared GPU NT-handle textures, hardware fences, and 256-byte shared memory (`IPC ABI v6`). Zero network activity and zero Windows Registry modifications are performed.
+- **Verifiable Cloud Builds**: Official release archives (`v3.1.2+`) are compiled directly on GitHub-hosted Windows runners via [`.github/workflows/build.yml`](.github/workflows/build.yml) with public build logs, `SHA256SUMS.txt` checksums, and **GitHub Artifact Attestations**:
+  ```powershell
+  gh attestation verify .\bf3-vu-dx12-dlss4-dlaa-v3.1.2-win.zip --repo l-117/bf3-vu-dx12-dlss4-dlaa
+  ```
+- **Clean Uninstallation & Security Policy**: Delete `dxgi.dll`, `bf3_dlss12_worker_x64.exe`, `bf3_ssaa.ini`, and `nvngx_dlss.dll` next to `vu.exe` to revert completely to stock Venice Unleashed. See **[SECURITY.md](SECURITY.md)** for full build-provenance verification steps and vulnerability reporting guidelines.
 
 ---
 
