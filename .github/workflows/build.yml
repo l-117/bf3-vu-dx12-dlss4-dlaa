@@ -162,14 +162,36 @@ jobs:
           $(cat "${SUM_FILE}")
           \`\`\`
 
-          > **Installation Note**: Extract and run \`install_to_vu.ps1\` — it atomically updates \`dxgi.dll\` + \`bf3_dlss12_worker_x64.exe\` (\`IPC ABI v6\`) and extracts an Authenticode-signed 64-bit \`nvngx_dlss.dll\` directly from your local NVIDIA driver NGX cache without redistributing proprietary NVIDIA binaries.
+          > **Installation Note**: Extract and run \`install_to_vu.ps1\` — it updates \`dxgi.dll\` + \`bf3_dlss12_worker_x64.exe\` (\`IPC ABI v6\`) together with rollback protection, records file ownership for clean uninstallation (\`install_to_vu.ps1 -Uninstall\`), and extracts an Authenticode-signed 64-bit \`nvngx_dlss.dll\` directly from your local NVIDIA driver NGX cache without redistributing proprietary NVIDIA binaries.
 
           EOF
 
           gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f tag_name="${TAG}" --jq .body >> "${NOTES_FILE}" || true
 
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${ZIP_FILE}" "${SUM_FILE}" --clobber --repo "${GITHUB_REPOSITORY}"
+            for FILE_PATH in "${ZIP_FILE}" "${SUM_FILE}"; do
+              ASSET_NAME="$(basename "${FILE_PATH}")"
+              LOCAL_SHA="$(sha256sum "${FILE_PATH}" | awk '{print $1}')"
+              ASSET_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq ".assets[] | select(.name == \"${ASSET_NAME}\")")"
+              if [ -n "${ASSET_JSON}" ]; then
+                ASSET_ID="$(printf '%s' "${ASSET_JSON}" | jq -r '.id')"
+                ASSET_STATE="$(printf '%s' "${ASSET_JSON}" | jq -r '.state')"
+                ASSET_DIGEST="$(printf '%s' "${ASSET_JSON}" | jq -r '.digest // ""')"
+                if [ "${ASSET_STATE}" = "uploaded" ]; then
+                  if [ "${ASSET_DIGEST}" = "sha256:${LOCAL_SHA}" ]; then
+                    echo "[SKIP] ${ASSET_NAME} already uploaded with matching sha256:${LOCAL_SHA}"
+                    continue
+                  else
+                    echo "[ERROR] Existing uploaded asset ${ASSET_NAME} has digest '${ASSET_DIGEST}' != local 'sha256:${LOCAL_SHA}'. Refusing to clobber; publish a new version tag instead." >&2
+                    exit 1
+                  fi
+                else
+                  echo "[CLEANUP] Removing incomplete '${ASSET_STATE}' placeholder asset ${ASSET_NAME} (id=${ASSET_ID})"
+                  gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${ASSET_ID}"
+                fi
+              fi
+              gh release upload "${TAG}" "${FILE_PATH}" --repo "${GITHUB_REPOSITORY}"
+            done
             gh release edit "${TAG}" --title "${TAG} — Native DX12 DLSS 4 Transformer DLAA Suite" --notes-file "${NOTES_FILE}" --repo "${GITHUB_REPOSITORY}"
           else
             gh release create "${TAG}" "${ZIP_FILE}" "${SUM_FILE}" \

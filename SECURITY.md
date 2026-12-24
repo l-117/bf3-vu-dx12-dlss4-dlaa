@@ -17,11 +17,11 @@ Starting with **`v3.1.2`**, official release archives are compiled directly on *
 
 1. **Verify GitHub Artifact Attestation** (proves the `.zip` was built directly from this repository on GitHub Actions):
    ```powershell
-   gh attestation verify .\bf3-vu-dx12-dlss4-dlaa-v3.1.2-win.zip --repo l-117/bf3-vu-dx12-dlss4-dlaa
+   gh attestation verify .\bf3-vu-dx12-dlss4-dlaa-v3.1.3-win.zip --repo l-117/bf3-vu-dx12-dlss4-dlaa
    ```
 2. **Verify SHA-256 Checksum**:
    ```powershell
-   Get-FileHash .\bf3-vu-dx12-dlss4-dlaa-v3.1.2-win.zip -Algorithm SHA256
+   Get-FileHash .\bf3-vu-dx12-dlss4-dlaa-v3.1.3-win.zip -Algorithm SHA256
    ```
    Compare the output against `SHA256SUMS.txt` attached to the GitHub Release (and printed in the GitHub Actions build log).
 3. **Build Locally From Source**:
@@ -32,13 +32,19 @@ Starting with **`v3.1.2`**, official release archives are compiled directly on *
 
 ## Clean Uninstallation
 
-This mod makes no system-wide changes. To uninstall completely, remove the following files from your Venice Unleashed client folder (next to `vu.exe`):
+This mod makes no system-wide changes and records file ownership in `.bf3_dlss_install_manifest.json` during scripted installation so pre-existing user files are never lost:
 
-- `dxgi.dll`
-- `bf3_dlss12_worker_x64.exe`
-- `bf3_ssaa.ini`
-- `nvngx_dlss.dll` (and `nvngx_dlss.dll.bak` if created by the installer)
-- `bf3_ssaa.log` / `bf3_dlss12_worker.log` (runtime log files)
+- **Automated Ownership-Aware Uninstallation (Recommended)**:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\install_to_vu.ps1 -VuDir "C:\Path\To\VeniceUnleashed\client" -Uninstall
+  ```
+  This removes `dxgi.dll`, `bf3_dlss12_worker_x64.exe`, runtime logs, and `.bf3_dlss_install_manifest.json`, while handling `nvngx_dlss.dll` and `bf3_ssaa.ini` strictly by recorded ownership:
+  - If `install_to_vu.ps1` replaced an older pre-existing `nvngx_dlss.dll`, it restores your original `nvngx_dlss.dll.bak` -> `nvngx_dlss.dll`.
+  - If `install_to_vu.ps1` newly extracted `nvngx_dlss.dll` where none existed before, it removes `nvngx_dlss.dll`.
+  - If you already had your own `nvngx_dlss.dll` (preserved untouched by the installer), it leaves your `nvngx_dlss.dll` in place.
+- **Manual Uninstallation**:
+  1. Delete `dxgi.dll`, `bf3_dlss12_worker_x64.exe`, `bf3_ssaa.ini`, `.bf3_dlss_install_manifest.json`, `bf3_ssaa.log`, and `bf3_dlss12_worker.log` next to `vu.exe`.
+  2. For `nvngx_dlss.dll`: if `nvngx_dlss.dll.bak` exists, move `nvngx_dlss.dll.bak` back over `nvngx_dlss.dll`; if `nvngx_dlss.dll` was newly added for this mod, delete it; if you had placed your own `nvngx_dlss.dll` prior to installing this mod and no `.bak` was created, keep it.
 
 ## Reporting Security Issues
 

@@ -553,7 +553,10 @@ struct WorkerSession {
     }
 
     bool SignalFenceOutOrdered(uint64_t targetVal, HANDLE hParent) {
-        if (queue && fenceOut && SUCCEEDED(queue->Signal(fenceOut, targetVal))) {
+        if (!fenceOut) {
+            return false;
+        }
+        if (queue && SUCCEEDED(queue->Signal(fenceOut, targetVal))) {
             return true;
         }
         const bool idleOk = WaitGpuIdle(hParent, 5000);
@@ -563,8 +566,14 @@ struct WorkerSession {
                       (unsigned long long)targetVal);
             return false;
         }
-        if (fenceOut && fenceOut->GetCompletedValue() < targetVal) {
-            fenceOut->Signal(targetVal);
+        if (fenceOut->GetCompletedValue() < targetVal) {
+            HRESULT hrSig = fenceOut->Signal(targetVal);
+            if (FAILED(hrSig) || fenceOut->GetCompletedValue() < targetVal) {
+                WorkerLog("[ERR] CPU fenceOut->Signal(%llu) failed: hr=0x%08X completed=%llu",
+                          (unsigned long long)targetVal, (unsigned)hrSig,
+                          (unsigned long long)fenceOut->GetCompletedValue());
+                return false;
+            }
         }
         return idleOk;
     }
@@ -1131,7 +1140,6 @@ int wmain(int argc, wchar_t** argv) {
             InterlockedExchange64((volatile LONG64*)&shm->failedFrame, (LONG64)tgt);
             if (!drainOk) {
                 InterlockedExchange((volatile LONG*)&shm->workerState, BF3_DLAA_STATE_ERROR);
-                InterlockedExchange64((volatile LONG64*)&shm->submittedFrame, (LONG64)tgt);
                 break;
             }
             InterlockedExchange64((volatile LONG64*)&shm->submittedFrame, (LONG64)tgt);
