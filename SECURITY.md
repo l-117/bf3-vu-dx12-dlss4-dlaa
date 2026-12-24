@@ -17,11 +17,11 @@ Starting with **`v3.1.2`**, official release archives are compiled directly on *
 
 1. **Verify GitHub Artifact Attestation** (proves the `.zip` was built directly from this repository on GitHub Actions):
    ```powershell
-   gh attestation verify .\bf3-vu-dx12-dlss4-dlaa-v3.1.4-win.zip --repo l-117/bf3-vu-dx12-dlss4-dlaa
+   gh attestation verify .\bf3-vu-dx12-dlss4-dlaa-v3.1.5-win.zip --repo l-117/bf3-vu-dx12-dlss4-dlaa
    ```
 2. **Verify SHA-256 Checksum**:
    ```powershell
-   Get-FileHash .\bf3-vu-dx12-dlss4-dlaa-v3.1.4-win.zip -Algorithm SHA256
+   Get-FileHash .\bf3-vu-dx12-dlss4-dlaa-v3.1.5-win.zip -Algorithm SHA256
    ```
    Compare the output against `SHA256SUMS.txt` attached to the GitHub Release (and printed in the GitHub Actions build log).
 3. **Build Locally From Source**:

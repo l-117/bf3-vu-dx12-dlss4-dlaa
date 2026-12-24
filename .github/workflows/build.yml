@@ -80,6 +80,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'x86 ABI check failed' }
           Remove-Item ci_abi_check.*, ci_abi_x64.*, ci_abi_x86.* -Force -ErrorAction SilentlyContinue
 
+      - name: Run PowerShell installer, upgrade, copy-isolation, and recovery tests
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tests\test_installer.ps1
+
       - name: Package release archive and SHA-256 checksums
         shell: pwsh
         run: |
