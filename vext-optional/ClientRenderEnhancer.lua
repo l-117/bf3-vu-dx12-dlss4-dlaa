@@ -155,7 +155,7 @@ function ClientRenderEnhancer:PrintStatus()
 		end
 	end)
 	print(string.format(
-		'[BF3-RenderEnhancer] Enabled=%s | FXAA=%s | MotionBlur=%s | MSAA=%sx | TransparencySSAA=%s | v3.1.3 Hotkeys: F7(NV-DLSS-Watermark) F8(Top-OSD) F10(DX12-DLAA/MV-TAA/SMAA/Bypass) F11(CAS)',
+		'[BF3-RenderEnhancer] Enabled=%s | FXAA=%s | MotionBlur=%s | MSAA=%sx | TransparencySSAA=%s | v3.1.4 Hotkeys: F7(NV-DLSS-Watermark) F8(Top-OSD) F10(DX12-DLAA/MV-TAA/SMAA/Bypass) F11(CAS)',
 		tostring(self._Enabled), s_Fxaa, s_Mb, s_Msaa, s_Tssaa
 	))
 end

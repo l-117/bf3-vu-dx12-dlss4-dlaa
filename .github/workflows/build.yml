@@ -169,10 +169,11 @@ jobs:
           gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f tag_name="${TAG}" --jq .body >> "${NOTES_FILE}" || true
 
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            RELEASE_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq '.id')"
             for FILE_PATH in "${ZIP_FILE}" "${SUM_FILE}"; do
               ASSET_NAME="$(basename "${FILE_PATH}")"
               LOCAL_SHA="$(sha256sum "${FILE_PATH}" | awk '{print $1}')"
-              ASSET_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq ".assets[] | select(.name == \"${ASSET_NAME}\")")"
+              ASSET_JSON="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100" | jq -c --arg name "${ASSET_NAME}" '.[] | select(.name == $name)')"
               if [ -n "${ASSET_JSON}" ]; then
                 ASSET_ID="$(printf '%s' "${ASSET_JSON}" | jq -r '.id')"
                 ASSET_STATE="$(printf '%s' "${ASSET_JSON}" | jq -r '.state')"
@@ -185,9 +186,12 @@ jobs:
                     echo "[ERROR] Existing uploaded asset ${ASSET_NAME} has digest '${ASSET_DIGEST}' != local 'sha256:${LOCAL_SHA}'. Refusing to clobber; publish a new version tag instead." >&2
                     exit 1
                   fi
-                else
-                  echo "[CLEANUP] Removing incomplete '${ASSET_STATE}' placeholder asset ${ASSET_NAME} (id=${ASSET_ID})"
+                elif [ "${ASSET_STATE}" = "starter" ]; then
+                  echo "[CLEANUP] Removing incomplete 'starter' placeholder asset ${ASSET_NAME} (id=${ASSET_ID})"
                   gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${ASSET_ID}"
+                else
+                  echo "[ERROR] Existing asset ${ASSET_NAME} (id=${ASSET_ID}) is in unexpected state '${ASSET_STATE}'. Aborting safely." >&2
+                  exit 1
                 fi
               fi
               gh release upload "${TAG}" "${FILE_PATH}" --repo "${GITHUB_REPOSITORY}"
